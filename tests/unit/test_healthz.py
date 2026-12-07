@@ -1,9 +1,10 @@
 from fastapi.testclient import TestClient
 
-from investigator.api import app
+from investigator.api import create_app
 
 
-def test_healthz_is_ok_without_external_dependencies() -> None:
-    response = TestClient(app).get("/healthz")
+def test_healthz_reports_ok() -> None:
+    client = TestClient(create_app())
+    response = client.get("/healthz")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}

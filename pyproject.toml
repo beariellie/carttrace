@@ -6,6 +6,8 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.115",
+    "google-cloud-bigquery>=3.47.1",
+    "langgraph>=0.4",
     "pydantic>=2.9",
     "uvicorn>=0.32",
 ]
@@ -33,6 +35,7 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests"]
 markers = [
     "live: needs real BigQuery or model credentials; opt-in only, never run in public CI",
 ]
