@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv
+.venv/
+# The real venv may live in .venv.nosync, with .venv as a symlink to it
+.venv.nosync/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Secrets and credentials (TECH_SPEC §8): never commit these
+.env
+.env.*
+!.env.example
+*credentials*.json
+application_default_credentials.json
+*.pem
+*.key
+
+# Data, dumps and traces (TECH_SPEC §8)
+*.dump
+*.sql.gz
+dumps/
+traces/
+eval/results/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
