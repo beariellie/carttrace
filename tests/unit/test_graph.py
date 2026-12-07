@@ -3,7 +3,7 @@ from datetime import date
 from decimal import Decimal
 from uuid import uuid4
 
-from investigator.analytics.contracts import OverviewResult, OverviewTotals
+from investigator.analytics.contracts import OverviewResult, OverviewTotals, QueryBudget
 from investigator.contracts import InvestigationRequest, WarningCode, Window
 from investigator.domain import ComparisonWindows, Mode, Status
 from investigator.fixture import HOLIDAY_DROP, SYNTHETIC_OVERVIEWS, FixturePlanner, FixtureWarehouse
@@ -11,13 +11,16 @@ from investigator.graph import Investigator
 
 
 class CountingWarehouse:
-    """Returns one canned overview and counts calls."""
+    """Returns one canned overview, counts calls and books the bytes a live job would."""
 
-    def __init__(self, result: OverviewResult) -> None:
+    def __init__(self, result: OverviewResult, processed_bytes: int = 0) -> None:
         self.result = result
+        self.processed_bytes = processed_bytes
         self.calls = 0
 
-    def get_overview(self, windows: ComparisonWindows) -> OverviewResult:
+    def get_overview(self, windows: ComparisonWindows, budget: QueryBudget) -> OverviewResult:
+        budget.reserve_job()
+        budget.processed_bytes += self.processed_bytes
         self.calls += 1
         return self.result
 
@@ -78,6 +81,7 @@ def test_missing_amounts_make_revenue_partial() -> None:
         missing_revenue_rows=12,
         duplicate_transaction_rows=0,
         sessions=22_100,
+        invalid_key_starts=0,
     )
     response = run(Investigator(FixturePlanner(), holiday_with(focus), Mode.LIVE), request())
     assert response.status is Status.PARTIAL
@@ -93,6 +97,7 @@ def test_revenue_is_not_compared_when_every_focus_amount_is_missing() -> None:
         missing_revenue_rows=3,
         duplicate_transaction_rows=0,
         sessions=10,
+        invalid_key_starts=0,
     )
     response = run(Investigator(FixturePlanner(), holiday_with(focus), Mode.LIVE), request())
     revenue = response.evidence[0].rows[0]
@@ -136,3 +141,21 @@ def test_requested_breakdown_is_reported_as_unavailable() -> None:
 def test_every_stage_is_reported() -> None:
     response = run(fixture_investigator(), request())
     assert [stage.name for stage in response.execution.stages] == ["plan", "execute", "render"]
+
+
+def test_live_responses_report_jobs_and_processed_bytes_from_the_request_budget() -> None:
+    warehouse = CountingWarehouse(SYNTHETIC_OVERVIEWS[HOLIDAY_DROP], processed_bytes=1_234)
+    response = run(Investigator(FixturePlanner(), warehouse, Mode.LIVE), request())
+    assert response.execution.tool_calls == 1
+    assert response.execution.processed_bytes == 1_234
+
+
+def test_fixture_responses_do_not_claim_measured_bytes() -> None:
+    response = run(fixture_investigator(), request())
+    assert response.execution.processed_bytes is None
+
+
+def test_each_request_gets_a_fresh_budget() -> None:
+    investigator = fixture_investigator()
+    for _ in range(4):  # more requests than one budget's job cap
+        assert run(investigator, request()).execution.tool_calls == 1

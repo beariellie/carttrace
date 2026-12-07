@@ -2,7 +2,12 @@
 
 from decimal import Decimal
 
-from investigator.analytics.contracts import DataUnavailableError, OverviewResult, OverviewTotals
+from investigator.analytics.contracts import (
+    DataUnavailableError,
+    OverviewResult,
+    OverviewTotals,
+    QueryBudget,
+)
 from investigator.contracts import InvestigationRequest
 from investigator.domain import EXAMPLE_FOCUS, ComparisonWindows, Intent, Plan
 
@@ -33,6 +38,7 @@ SYNTHETIC_OVERVIEWS = {
             missing_revenue_rows=0,
             duplicate_transaction_rows=2,
             sessions=22_100,
+            invalid_key_starts=0,
         ),
         baseline=OverviewTotals(
             purchase_events=700,
@@ -40,6 +46,7 @@ SYNTHETIC_OVERVIEWS = {
             missing_revenue_rows=0,
             duplicate_transaction_rows=5,
             sessions=33_500,
+            invalid_key_starts=0,
         ),
         template_version=FIXTURE_TEMPLATE_VERSION,
     ),
@@ -49,7 +56,8 @@ SYNTHETIC_OVERVIEWS = {
 class FixtureWarehouse:
     """Serves synthetic overviews for the shipped example windows only."""
 
-    def get_overview(self, windows: ComparisonWindows) -> OverviewResult:
+    def get_overview(self, windows: ComparisonWindows, budget: QueryBudget) -> OverviewResult:
+        budget.reserve_job()
         try:
             return SYNTHETIC_OVERVIEWS[windows]
         except KeyError:

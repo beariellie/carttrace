@@ -5,13 +5,19 @@ and are reached through ports, so fixture and live adapters share this exact cod
 """
 
 import operator
+import time
 from collections.abc import Callable
 from typing import Annotated, Protocol, TypedDict
 from uuid import UUID
 
 from langgraph.graph import END, START, StateGraph
 
-from investigator.analytics.contracts import DataUnavailableError, OverviewResult, Warehouse
+from investigator.analytics.contracts import (
+    DataUnavailableError,
+    OverviewResult,
+    QueryBudget,
+    Warehouse,
+)
 from investigator.contracts import (
     Claim,
     Execution,
@@ -43,6 +49,8 @@ from investigator.evidence import (
 )
 
 RECURSION_LIMIT = 12
+# Spec §8: external operations must finish by second 57 of the 60-second request deadline.
+WAREHOUSE_DEADLINE_S = 57.0
 EXAMPLE_HINT = f"For example: {EXAMPLE_FOCUS.start} to {EXAMPLE_FOCUS.end}."
 CLARIFY_MESSAGE = (
     f"Which period should I investigate? Pick a focus period of 1–31 days. {EXAMPLE_HINT}"
@@ -63,6 +71,7 @@ class Planner(Protocol):
 
 class InvestigationState(TypedDict, total=False):
     request: InvestigationRequest
+    budget: QueryBudget
     plan: Plan
     windows: ComparisonWindows
     overview: OverviewResult
@@ -70,7 +79,6 @@ class InvestigationState(TypedDict, total=False):
     answer: str
     claims: list[Claim]
     evidence: list[OverviewEvidence]
-    tool_calls: int
     warnings: Annotated[list[ResponseWarning], operator.add]
     stages: Annotated[list[Stage], operator.add]
 
@@ -97,14 +105,27 @@ def _end_if_stopped(next_node: str) -> Callable[[InvestigationState], str]:
 class Investigator:
     """Runs the investigation graph and shapes its final state into the HTTP response."""
 
-    def __init__(self, planner: Planner, warehouse: Warehouse, mode: Mode) -> None:
+    def __init__(
+        self,
+        planner: Planner,
+        warehouse: Warehouse,
+        mode: Mode,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._planner = planner
         self._warehouse = warehouse
         self._mode = mode
+        self._clock = clock
         self._graph = self._build()
 
     def investigate(self, request: InvestigationRequest, request_id: UUID) -> InvestigationResponse:
-        initial: InvestigationState = {"request": request, "warnings": [], "stages": []}
+        budget = QueryBudget.starting_now(WAREHOUSE_DEADLINE_S, self._clock)
+        initial: InvestigationState = {
+            "request": request,
+            "budget": budget,
+            "warnings": [],
+            "stages": [],
+        }
         state = self._graph.invoke(initial, config={"recursion_limit": RECURSION_LIMIT})
         return self._response(state, request_id)
 
@@ -134,10 +155,10 @@ class Investigator:
 
     def _execute(self, state: InvestigationState) -> InvestigationState:
         try:
-            overview = self._warehouse.get_overview(state["windows"])
+            overview = self._warehouse.get_overview(state["windows"], state["budget"])
         except DataUnavailableError as error:
-            return {"tool_calls": 1, **_stop("execute", Status.INSUFFICIENT_DATA, str(error))}
-        return {"overview": overview, "tool_calls": 1, "stages": _ok("execute")}
+            return _stop("execute", Status.INSUFFICIENT_DATA, str(error))
+        return {"overview": overview, "stages": _ok("execute")}
 
     def _render(self, state: InvestigationState) -> InvestigationState:
         overview = state["overview"]
@@ -164,7 +185,9 @@ class Investigator:
         windows = state.get("windows")
         plan = state.get("plan")
         evidence = state.get("evidence", [])
-        synthetic = [SYNTHETIC_WARNING] if self._mode is Mode.FIXTURE else []
+        budget = state["budget"]
+        live = self._mode is Mode.LIVE
+        synthetic = [] if live else [SYNTHETIC_WARNING]
         return InvestigationResponse(
             request_id=request_id,
             mode=self._mode,
@@ -177,5 +200,9 @@ class Investigator:
             evidence=evidence,
             sources=[GA4_SAMPLE] if evidence else [],
             warnings=synthetic + state["warnings"],
-            execution=Execution(stages=state["stages"], tool_calls=state.get("tool_calls", 0)),
+            execution=Execution(
+                stages=state["stages"],
+                tool_calls=budget.jobs_used,
+                processed_bytes=budget.processed_bytes if live else None,
+            ),
         )

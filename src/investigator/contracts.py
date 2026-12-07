@@ -107,6 +107,7 @@ class PeriodCounts(StrictModel):
 class OverviewQuality(StrictModel):
     missing_revenue_rows: PeriodCounts
     duplicate_transaction_rows: PeriodCounts
+    invalid_key_starts: PeriodCounts
 
 
 class OverviewEvidence(StrictModel):

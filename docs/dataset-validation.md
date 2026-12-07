@@ -119,3 +119,29 @@ Pick the final story only after the live gold cases confirm it with full coverag
 | — | Steer the demo story away from late January (F1) | Adopted |
 | D1 | Purchase grain when transaction IDs repeat (F2) | **Adopted 2026-12-07:** keep event grain to match GA4, and add a `duplicate_transaction_rows` quality counter with a warning when it is above zero. |
 | D2 | Funnel with sparse `add_to_cart` (F3) | **Adopted 2026-12-07:** keep the strict funnel as specified, and add a `purchase_sessions_skipping_stage` counter plus a disclosure on the funnel view. |
+
+## 5. Template verification (milestone 2)
+
+Run on 2026-12-07 with `uv run pytest -m live` (operator credentials, BigQuery sandbox). Aggregates only.
+
+**Semantic checks.** The three templates (`overview@1`, `breakdown@1` for both dimensions, `funnel@1`) were run over the synthetic events in `tests/fixtures/ga4_synthetic.py`, inlined as a typed `ARRAY<STRUCT>` in place of the export scan. Every hand-calculated value matched: purchase rows at event grain, F1 missing amounts, duplicate transaction rows, the repeated `ga_session_id`, the invalid key, the strict-tie and midnight-crossing funnel cases, and the device and medium buckets. These runs scan 0 bytes.
+
+**Dry-run estimates** with the exact rendered SQL and parameters:
+
+| Template | One day per window (2020-12-20..21) | Paired weeks (2020-12-14..27) |
+|---|---|---|
+| `overview@1` | 17.3 MiB | 147.0 MiB |
+| `breakdown@1` device | 2.2 MiB | 18.5 MiB |
+| `breakdown@1` medium | 2.3 MiB | 19.0 MiB |
+| `funnel@1` | 17.7 MiB | 150.4 MiB |
+
+Suffix pruning works: the scan grows with the number of daily shards in the comparison. The largest allowed comparison (two 31-day windows) should stay under about 0.7 GiB, well inside the 5 GiB per-job cap. The cap can be tightened once that range has been dry-run too.
+
+**Real overview, holiday drop.** Focus 2020-12-21..27 against baseline 2020-12-14..20. Purchase events, recorded revenue and sessions match the independent EDA weekly series exactly. 154,132,646 bytes were processed.
+
+| Period | Purchase events | Recorded revenue (USD) | Missing amounts | Duplicate transaction rows | Sessions | Invalid-key starts |
+|---|---|---|---|---|---|---|
+| Baseline | 686 | 47,302 | 15 | 8 | 33,080 | 0 |
+| Focus | 257 | 14,716 | 8 | 3 | 21,840 | 0 |
+
+Both windows have some missing amounts, so a live revenue comparison for this case is reported as partial, with recorded subtotals.

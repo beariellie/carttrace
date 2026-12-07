@@ -62,6 +62,9 @@ def overview_evidence(result: OverviewResult, evidence_id: str) -> OverviewEvide
         duplicate_transaction_rows=PeriodCounts(
             focus=focus.duplicate_transaction_rows, baseline=baseline.duplicate_transaction_rows
         ),
+        invalid_key_starts=PeriodCounts(
+            focus=focus.invalid_key_starts, baseline=baseline.invalid_key_starts
+        ),
     )
     return OverviewEvidence(
         id=evidence_id, template_version=result.template_version, rows=rows, quality=quality

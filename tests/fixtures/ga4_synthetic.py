@@ -224,9 +224,11 @@ EXPECTED: dict[str, Any] = {
             "checked_out": 1,
             "purchased": 1,
             "purchase_sessions_skipping_stage": 2,
+            "invalid_key_events": 0,
         },
         # started S6 S7; viewed S6 S7; carted, checked out and purchased S6.
         # purchase sessions S5 S6 S7, of which S5 (no start in window) and S7 skipped -> 2
+        # tracked-stage events with an invalid key: the S8 session_start -> 1
         "focus": {
             "started": 2,
             "viewed": 2,
@@ -234,6 +236,7 @@ EXPECTED: dict[str, Any] = {
             "checked_out": 1,
             "purchased": 1,
             "purchase_sessions_skipping_stage": 2,
+            "invalid_key_events": 1,
         },
     },
     # (purchase_events, recorded_revenue_usd or None when every amount is missing)

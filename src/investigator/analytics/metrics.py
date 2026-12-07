@@ -17,3 +17,12 @@ def relative_change_pct(focus: Amount | None, baseline: Amount | None) -> Decima
     if focus is None or baseline is None or baseline <= 0:
         return None
     return Decimal(100) * (Decimal(focus) - Decimal(baseline)) / Decimal(baseline)
+
+
+def recorded_revenue_or_none(
+    purchase_events: int, missing_revenue_rows: int, recorded_revenue_usd: Decimal
+) -> Decimal | None:
+    """The recorded subtotal, or None when purchase rows exist but every amount is missing."""
+    if purchase_events > 0 and missing_revenue_rows == purchase_events:
+        return None
+    return recorded_revenue_usd

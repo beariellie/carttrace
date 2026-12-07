@@ -44,6 +44,7 @@ def totals(**overrides: object) -> OverviewTotals:
         "missing_revenue_rows": 0,
         "duplicate_transaction_rows": 0,
         "sessions": 5,
+        "invalid_key_starts": 0,
     }
     values.update(overrides)
     return OverviewTotals(**values)  # type: ignore[arg-type]
@@ -73,3 +74,5 @@ def test_totals_reject_impossible_counts() -> None:
         totals(sessions=-1)
     with pytest.raises(ValueError):
         totals(purchase_events=1, missing_revenue_rows=2)
+    with pytest.raises(ValueError):
+        totals(invalid_key_starts=-1)
