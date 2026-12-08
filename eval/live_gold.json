@@ -1,0 +1,163 @@
+{
+  "frozen_at": "2026-12-08T04:33:30Z",
+  "location": "US",
+  "windows": {
+    "baseline": {
+      "start": "2020-12-14",
+      "end": "2020-12-20"
+    },
+    "focus": {
+      "start": "2020-12-21",
+      "end": "2020-12-27"
+    }
+  },
+  "template_versions": {
+    "overview": 1,
+    "breakdown": 1,
+    "funnel": 1
+  },
+  "corpus_version": "cf227bc03074ba9c",
+  "note": "Reviewed aggregate outputs of the independent reference queries. No rows or IDs.",
+  "cases": {
+    "overview": {
+      "reference_query": "eval/live_reference/overview.sql",
+      "reference": {
+        "baseline": {
+          "purchase_events": 686,
+          "recorded_revenue_usd": "47302",
+          "missing_revenue_rows": 15,
+          "duplicate_transaction_rows": 8,
+          "sessions": 33080,
+          "invalid_key_starts": 0
+        },
+        "focus": {
+          "purchase_events": 257,
+          "recorded_revenue_usd": "14716",
+          "missing_revenue_rows": 8,
+          "duplicate_transaction_rows": 3,
+          "sessions": 21840,
+          "invalid_key_starts": 0
+        }
+      }
+    },
+    "device": {
+      "reference_query": "eval/live_reference/device.sql",
+      "reference": {
+        "baseline": {
+          "desktop": {
+            "purchase_events": 392,
+            "recorded_revenue_usd": "28415",
+            "missing_revenue_rows": 11
+          },
+          "mobile": {
+            "purchase_events": 288,
+            "recorded_revenue_usd": "18496",
+            "missing_revenue_rows": 4
+          },
+          "tablet": {
+            "purchase_events": 6,
+            "recorded_revenue_usd": "391",
+            "missing_revenue_rows": 0
+          }
+        },
+        "focus": {
+          "desktop": {
+            "purchase_events": 132,
+            "recorded_revenue_usd": "9074",
+            "missing_revenue_rows": 5
+          },
+          "mobile": {
+            "purchase_events": 117,
+            "recorded_revenue_usd": "5248",
+            "missing_revenue_rows": 3
+          },
+          "tablet": {
+            "purchase_events": 8,
+            "recorded_revenue_usd": "394",
+            "missing_revenue_rows": 0
+          }
+        }
+      }
+    },
+    "medium": {
+      "reference_query": "eval/live_reference/medium.sql",
+      "reference": {
+        "baseline": {
+          "(none)": {
+            "purchase_events": 168,
+            "recorded_revenue_usd": "11475",
+            "missing_revenue_rows": 5
+          },
+          "cpc": {
+            "purchase_events": 21,
+            "recorded_revenue_usd": "1460",
+            "missing_revenue_rows": 0
+          },
+          "organic": {
+            "purchase_events": 196,
+            "recorded_revenue_usd": "15018",
+            "missing_revenue_rows": 6
+          },
+          "referral": {
+            "purchase_events": 145,
+            "recorded_revenue_usd": "9740",
+            "missing_revenue_rows": 2
+          },
+          "unknown": {
+            "purchase_events": 156,
+            "recorded_revenue_usd": "9609",
+            "missing_revenue_rows": 2
+          }
+        },
+        "focus": {
+          "(none)": {
+            "purchase_events": 60,
+            "recorded_revenue_usd": "3580",
+            "missing_revenue_rows": 3
+          },
+          "cpc": {
+            "purchase_events": 6,
+            "recorded_revenue_usd": "186",
+            "missing_revenue_rows": 0
+          },
+          "organic": {
+            "purchase_events": 68,
+            "recorded_revenue_usd": "3278",
+            "missing_revenue_rows": 0
+          },
+          "referral": {
+            "purchase_events": 51,
+            "recorded_revenue_usd": "3976",
+            "missing_revenue_rows": 2
+          },
+          "unknown": {
+            "purchase_events": 72,
+            "recorded_revenue_usd": "3696",
+            "missing_revenue_rows": 3
+          }
+        }
+      }
+    },
+    "funnel": {
+      "reference_query": "eval/live_reference/funnel.sql",
+      "reference": {
+        "baseline": {
+          "started": 33080,
+          "viewed": 6933,
+          "carted": 1948,
+          "checked_out": 674,
+          "purchased": 387,
+          "purchase_sessions_skipping_stage": 163
+        },
+        "focus": {
+          "started": 21840,
+          "viewed": 4035,
+          "carted": 926,
+          "checked_out": 282,
+          "purchased": 168,
+          "purchase_sessions_skipping_stage": 65
+        }
+      }
+    }
+  }
+}

@@ -272,7 +272,9 @@ class Investigator:
         gathered = _gather(state)
         context = DrillDownContext(gathered.overview, tuple(gathered.breakdowns), remaining)
         decision = self._decider.decide(context)
-        detail = f"{decision.choice} ({decision.reason})"
+        detail = f"{decision.choice} ({decision.reason})" + (
+            " (rule fallback)" if decision.fallback else ""
+        )
         if decision.choice is DrillDownChoice.DONE:
             return {"decisions": decisions + 1, "loop_done": True, "stages": _ok("decide", detail)}
         choice = Breakdown(decision.choice.value)

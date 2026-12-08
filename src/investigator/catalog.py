@@ -123,6 +123,15 @@ CLARIFY_MESSAGES = {
         "Breakdowns apply to comparisons only. Ask again without a breakdown, or ask how a "
         "metric changed by device or acquisition medium."
     ),
+    ClarifyReason.CONFLICTING_DATES: (
+        "The dates in the question differ from the focus period in the form. Use one of them: "
+        "clear the form dates, or remove the dates from the question."
+    ),
+    ClarifyReason.UNREADABLE: (
+        "I couldn't turn that into a supported analysis. Ask how purchase revenue, purchase "
+        "events or sessions changed in a period, about the funnel, or for a definition. "
+        + SUGGESTION
+    ),
 }
 
 

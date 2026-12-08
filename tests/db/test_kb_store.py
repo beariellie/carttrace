@@ -13,7 +13,13 @@ import pytest
 from investigator.config import DEFAULT_KB_DIR
 from investigator.domain import DefinitionTopic
 from investigator.embeddings import HashingEmbedder
-from investigator.kb_store import PgVectorRetriever, apply_migrations, corpus_version, seed
+from investigator.kb_store import (
+    PgVectorRetriever,
+    apply_migrations,
+    corpus_version,
+    create_reader_login,
+    seed,
+)
 from investigator.retrieval import (
     TOPIC_TAGS,
     RetrievalError,
@@ -139,3 +145,15 @@ def test_nothing_relevant_is_an_empty_result_not_an_error(database: str) -> None
     seed(database, CHUNKS, HashingEmbedder())
     retriever = PgVectorRetriever(database, HashingEmbedder(), timeout_s=3.0)
     assert retriever.search(RetrievalQuery("zzz qqq xxx", ())).chunks == ()
+
+
+def test_the_app_login_can_read_but_not_write(database: str) -> None:
+    seed(database, CHUNKS, HashingEmbedder())
+    create_reader_login(database, "kb_app_test", "test-only-password")
+    create_reader_login(database, "kb_app_test", "test-only-password")  # idempotent
+    password = "test-only-password"
+    app = psycopg.conninfo.make_conninfo(database, user="kb_app_test", password=password)
+    retriever = PgVectorRetriever(app, HashingEmbedder(), timeout_s=3.0)
+    assert retriever.search(RetrievalQuery("sessions", (DefinitionTopic.SESSIONS,))).chunks
+    with psycopg.connect(app) as connection, pytest.raises(psycopg.errors.InsufficientPrivilege):
+        connection.execute("DELETE FROM kb_chunks")

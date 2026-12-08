@@ -2,7 +2,13 @@
 
 An e-commerce investigation agent over Google's public, obfuscated GA4 BigQuery sample (the Google Merchandise Store, 2020-11-01 to 2021-01-31). An analyst asks a question such as "How did purchase revenue change week over week, and which devices drove it?" The agent plans the analysis, runs reviewed SQL templates, drills down within a strict budget, and returns an answer where every number links to the evidence row it came from.
 
-> **Status:** milestone 4. A one-page Streamlit UI, a curated methodology corpus with keyword and pgvector search, a Docker Compose fixture quickstart and an offline evaluation harness sit on top of the milestone 3 API. The analytics layer (three reviewed GoogleSQL templates and a cost-controlled BigQuery adapter) is verified against the real sample. The local model planner and the planner comparison come next, which is when live mode opens. Milestones are in [TECH_SPEC.md §11](TECH_SPEC.md#11-milestones-and-definition-of-done).
+> **Status:** milestone 5 (live validation). Live mode now works end to end:
+>
+> - a local Ollama model plans each question and makes the drill-down decisions;
+> - BigQuery runs the reviewed templates under a byte cap;
+> - four live gold cases match independent reference queries.
+>
+> Fixture mode is unchanged and still needs no credentials. Still open: a first run of the Compose live overlay, which waits on Docker. Everything runs locally and free: no paid model APIs. Milestones are in [TECH_SPEC.md §11](TECH_SPEC.md#11-milestones-and-definition-of-done).
 
 ## Quickstart (fixture mode, Docker)
 
@@ -51,12 +57,38 @@ Interactive docs are at `/docs` while the server runs. Requests over 8 KiB get `
 
 ### How an investigation runs
 
-1. **Plan.** A planner turns the question into a typed plan: compare, funnel, definition, clarify or unsupported, plus optional dates and breakdown. The server re-checks the plan, derives the baseline (the equal-length period just before the focus) and stops with a concrete question when the period is missing, rolling ("last week") or outside the sample. Fixture mode uses a keyword planner that understands the presets and close phrasings. A local model planner comes next.
+1. **Plan.** A planner turns the question into a typed plan: compare, funnel, definition, clarify or unsupported, plus optional dates and breakdown. The server re-checks the plan, derives the baseline (the equal-length period just before the focus) and stops with a concrete question when the period is missing, rolling ("last week") or outside the sample. Fixture mode uses a keyword planner that understands the presets and close phrasings. Live mode uses a local model (`qwen3:8b` on Ollama by default):
+   - one JSON-schema-constrained call, plus at most one repair, inside 10 seconds;
+   - the question is passed as delimited, untrusted data;
+   - server rules decide the final plan: form values win, dates that conflict with the form ask for clarification, rolling dates ask for a period, and dates drawn from a question with no numbers are discarded as invented.
 2. **Retrieve.** Curated methodology search returns up to four documents for the plan's topics (see [Retrieval](#retrieval)). If the search backend fails, the bundled keyword search takes over and the response is marked `partial` with a warning.
-3. **Execute.** Definitions answer from the topic's canonical card, citing it and any matching Google reference, with no query. Funnels run the overview and the funnel. Comparisons run the overview, then either the breakdown the user named or a **drill-down loop**: a decider sees only the verified results so far and picks `device`, `first_user_medium` or `done`. The server rejects a repeated choice.
+3. **Execute.** Definitions answer from the topic's canonical card, citing it and any matching Google reference, with no query. Funnels run the overview and the funnel. Comparisons run the overview, then either the breakdown the user named or a **drill-down loop**: a decider sees only the verified results so far and picks `device`, `first_user_medium` or `done`. The server rejects a repeated choice. In live mode the decider is the local model. If the model is unreachable or replies twice with something unusable, the deterministic rules decide instead, and the trace says "(rule fallback)".
 4. **Verify and render.** Breakdown buckets must add up exactly to the overview, and the funnel must start from the overview's sessions. Sentences are written from evidence rows only, each claim cites its row and field, and a validator rejects any citation that does not resolve before the response leaves the server.
 
 The drill-down loop is what makes this an agent rather than a fixed router, so it is bounded: at most 2 decisions and 3 queries per request, inside a 57-second query deadline and a per-query byte cap. Each extra breakdown costs a real BigQuery job and adds latency, and with only two dimensions more steps would add nothing. When a secondary breakdown fails or is refused by the budget, the verified overview is still returned, marked `partial`.
+
+### Live mode (optional)
+
+Live mode answers from the real sample. It needs:
+
+- Google Application Default Credentials;
+- a BigQuery billing project (the free sandbox is enough);
+- Ollama with `qwen3:8b` and `nomic-embed-text` pulled.
+
+```bash
+gcloud auth application-default login
+ollama pull qwen3:8b && ollama pull nomic-embed-text
+cp .env.example .env            # set BQ_PROJECT_ID; .env is git-ignored
+APP_MODE=live uv run --env-file .env uvicorn --factory investigator.api:create_app
+```
+
+Retrieval uses keyword search unless `DATABASE_URL` points at a seeded pgvector database. With Docker, `compose.live.yaml` adds that database, a one-shot seeding job and a read-only login for the API:
+
+```bash
+docker compose -f compose.yaml -f compose.live.yaml --env-file .env up --build
+```
+
+Every BigQuery job is dry-run first. It is refused if the estimate passes the per-job cap (5 GiB, lowered with `BQ_MAX_BYTES_PER_JOB`), and the same cap goes to BigQuery as `maximum_bytes_billed`. Results of wildcard-table queries are not cached, so each repeated question is billed again. A one-week comparison processes about 185 MiB and a funnel about 300 MiB. Setup, controls, measurements and known gaps are in [docs/deployment.md](docs/deployment.md).
 
 ### Live BigQuery checks (optional)
 
@@ -67,6 +99,13 @@ BQ_PROJECT_ID=your-project uv run pytest -m live
 ```
 
 Results are recorded in [docs/dataset-validation.md §5](docs/dataset-validation.md#5-template-verification-milestone-2).
+
+The live gold cases compare the app's overview, device breakdown, medium breakdown and funnel for the holiday week against four reference queries in [`eval/live_reference/`](eval/live_reference). Those queries were written by hand from the spec, without the app's templates. The reviewed aggregates are frozen in [`eval/live_gold.json`](eval/live_gold.json), and later runs compare against them too. A run processes about 670 MiB.
+
+```bash
+BQ_PROJECT_ID=your-project uv run python -m eval.live_gold
+BQ_PROJECT_ID=your-project uv run python -m scripts.live_probe --only session_definition rolling_date
+```
 
 ### Retrieval
 
@@ -90,6 +129,7 @@ The `db` tests run against a disposable Postgres with pgvector when `KB_TEST_DAT
 uv run python -m eval.runner routes      # 24 offline route, metric and citation cases
 uv run python -m eval.runner retrieval   # 10 held-out definition paraphrases
 uv run python -m eval.runner retrieval --backend pgvector --embedder ollama   # needs DATABASE_URL
+uv run python -m eval.runner planners --models ollama:qwen3:4b ollama:qwen3:8b
 ```
 
 Each run writes JSON and a Markdown summary to `eval/results/` (git-ignored). Expected values in [`eval/cases.jsonl`](eval/cases.jsonl) were calculated by hand from the synthetic inputs, not by the application's metric code. The harness also checks citations itself, independently of the application's validator. The retrieval set is separate from the route cases and passes question text only, with no planner topic.
@@ -106,15 +146,49 @@ Fixture results, 2026-12-08 (Python 3.12, ARM laptop, in-process):
 | Latency p50 / p95 (n=24) | about 1 ms / 4 ms in-process, synthetic data, no model |
 | Cost | $0 |
 | Retrieval, keyword/tag search | 8/10 hits in the top four (target 9/10, not met) |
-| Retrieval, embeddings | not measured yet (needs a local Ollama model and Postgres) |
+| Retrieval, embeddings (pgvector, `nomic-embed-text`) | 10/10 hits in the top four (target met); 22 ms p50, 94 ms p95 including the embedding call |
 
-The keyword search misses two paraphrases that share no words with their cards ("phones and computers" for device category, "path from landing to buying" for the funnel). The corpus was not re-tagged to fit the held-out set. Embedding search is meant to close this gap and will be measured with the model planner. Live gold cases, the planner model comparison, token counts and schema-repair rates are not measured in fixture mode.
+The keyword search misses two paraphrases that share no words with their cards ("phones and computers" for device category, "path from landing to buying" for the funnel). The corpus was not re-tagged to fit the held-out set. Embedding search closes the gap: both paraphrases rank their card first. It was measured on Postgres 18 with pgvector 0.8.7 (Homebrew) and Ollama on the same laptop; the Compose image uses Postgres 17 with the same pgvector. The `db` tests also pass against that server.
+
+### Live results, 2026-12-08
+
+Measured on an ARM laptop with Ollama local and BigQuery in `US`.
+
+| Measure | Result |
+| --- | --- |
+| Live gold cases (overview, device, medium, funnel) | 4/4 match independent reference queries: integers exact, dollars within one cent |
+| BigQuery processed by the gold run | 669.9 MiB over 8 jobs (4 reference, 4 app); every dry-run estimate matched the processed bytes |
+| App query latency | 3.1–5.0 s per job, dry run included |
+| End-to-end, live (n=5, sequential) | Drill-down preset 16.6 s (3 jobs, 184.5 MiB); funnel preset 11.7 s (2 jobs, 297.4 MiB); definition, clarification and refusal 3.0–4.0 s with 0 jobs |
+| Out-of-policy jobs | 0 |
+
+The drill-down preset returns `partial` in live mode, and that is correct: some purchase rows in the real sample carry no amount (finding F1), so the revenue comparison is flagged as incomplete. The 20-request latency probe in the spec was not run, because it would process about 5 GiB.
+
+### Planner comparison, 2026-12-08
+
+[`eval/planners.py`](eval/planners.py) runs every model on the same prompt, schema, repair rule and server rules, locally on Ollama at no cost. It uses two case sets:
+
+- **Tuning:** the 24 route cases. The prompt wording was adjusted while looking at local results on these, so they flatter every model a little.
+- **Held-out:** 24 planner cases written before the prompt was frozen and never used to change it.
+
+A plan counts as right only when every expected field matches (intent, breakdown, clarification reason, limit, topic, dates). Drill-down agreement is measured against the deterministic rule decider on the fixture's two decision points. Each model gets one untimed warm-up call first.
+
+| Model | Held-out intent | Held-out plan | Tuning plan | Drill-down agreement | Repairs | Tokens in/out | Planning p50 / p95 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `qwen3:4b` (Ollama) | 23/24 | 19/24 | 23/24 | 0/2 | 0/48 | 27,266 / 2,708 | 1.6 s / 2.2 s |
+| `qwen3:8b` (Ollama) | 23/24 | 23/24 | 23/24 | 2/2 | 0/48 | 27,572 / 2,810 | 4.0 s / 5.9 s |
+
+`qwen3:8b` is the live default.
+- **4B misses:** mostly wrong enum choices on held-out questions (for example, SQL deletion classed as an identifiers request), and it ended the drill-down at once, as "no material change", although revenue fell 68%.
+- **Both models** answered "How is average order value defined?" as a definition, although it is not one of the topics.
 
 ## Docs
 
 - [TECH_SPEC.md](TECH_SPEC.md): product behaviour, metric contracts, architecture, safety limits, evaluation and milestones.
 - [kb/](kb): the curated methodology corpus the retrieval step searches.
 - [docs/dataset-validation.md](docs/dataset-validation.md): what the aggregate EDA found in the sample and the data decisions it led to. Raw probe output is in [docs/eda-results.md](docs/eda-results.md).
+- [docs/deployment.md](docs/deployment.md): running each mode, the cost, model, database and container controls, measured operation and known gaps.
+- [docs/walkthrough.md](docs/walkthrough.md): a five-minute demo script.
 
 ## Data
 

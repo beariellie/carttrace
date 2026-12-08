@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import psycopg
+from psycopg import sql
 from psycopg.rows import dict_row
 
 from investigator.domain import DefinitionTopic
@@ -67,6 +68,20 @@ def apply_migrations(conninfo: str, directory: Path) -> list[str]:
                 )
             applied.append(path.name)
     return applied
+
+
+def create_reader_login(conninfo: str, login: str, password: str) -> None:
+    """Create or update a login role whose only privilege is membership in kb_reader."""
+    role = sql.Identifier(login)
+    with psycopg.connect(conninfo) as connection:
+        exists = connection.execute(
+            "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = %s)", (login,)
+        ).fetchone()
+        verb = sql.SQL("ALTER") if exists and exists[0] else sql.SQL("CREATE")
+        connection.execute(
+            sql.SQL("{} ROLE {} LOGIN PASSWORD {}").format(verb, role, sql.Literal(password))
+        )
+        connection.execute(sql.SQL("GRANT kb_reader TO {}").format(role))
 
 
 def corpus_version(chunks: tuple[Chunk, ...]) -> str:

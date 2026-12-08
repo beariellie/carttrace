@@ -70,6 +70,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+      - name: Live overlay is valid Compose (placeholder values, nothing starts)
+        env:
+          BQ_PROJECT_ID: placeholder-project
+          KB_ADMIN_PASSWORD: placeholder
+          KB_READER_PASSWORD: placeholder
+          ADC_FILE: /dev/null
+        run: docker compose -f compose.yaml -f compose.live.yaml config --quiet
       - name: Build and start the fixture stack
         run: docker compose up --build --detach --wait --wait-timeout 180
       - name: Image runs as a non-root user

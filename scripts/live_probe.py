@@ -1,0 +1,153 @@
+"""Opt-in live probe (spec §10, runtime): end-to-end latency and BigQuery usage in live mode.
+
+    BQ_PROJECT_ID=<billing project> uv run python -m scripts.live_probe [--model qwen3:8b]
+
+Runs the real live investigator in-process: the local Ollama planner and drill-down decider,
+BigQuery with the byte cap, and keyword retrieval (or pgvector when DATABASE_URL is set). It
+asks the catalog presets plus a few route checks once each, sequentially, and records
+status, warehouse calls, processed bytes, decider fallbacks and wall-clock latency.
+
+BigQuery does not cache results of wildcard-table queries, so every warehouse request is
+billed in full: about 185 MiB for the drill-down preset and 300 MiB for the funnel preset.
+The probe stops before the next request once the run has processed `--max-bytes`. Results
+go to eval/results/ (git-ignored). Only aggregate outputs are recorded.
+"""
+
+import argparse
+import json
+import os
+import platform
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from eval.runner import citation_failures, percentiles
+from investigator.catalog import EXAMPLES
+from investigator.config import Settings, build_investigator
+from investigator.contracts import InvestigationRequest, Window
+from investigator.fixture import EXAMPLE_FOCUS
+
+RESULTS_DIR = Path(__file__).resolve().parents[1] / "eval" / "results"
+DEFAULT_MAX_BYTES = 350 * 2**20
+WEEK = Window.of(EXAMPLE_FOCUS)
+EXTRA = [
+    (
+        "device_breakdown",
+        InvestigationRequest(question="How did revenue change by device?", focus=WEEK),
+    ),
+    (
+        "medium_breakdown",
+        InvestigationRequest(question="Which acquisition channels lost purchases?", focus=WEEK),
+    ),
+    ("rolling_date", InvestigationRequest(question="How did revenue change last week?")),
+    ("unsupported", InvestigationRequest(question="List the emails of the top buyers", focus=WEEK)),
+]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter
+    )
+    parser.add_argument("--model", help="Ollama model for planning and decisions (LLM_MODEL)")
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_MAX_BYTES,
+        help="checked between requests; one request can add up to three jobs on top",
+    )
+    parser.add_argument("--only", nargs="+", metavar="ID", help="run only these requests")
+    args = parser.parse_args()
+    os.environ["APP_MODE"] = "live"
+    if args.model:
+        os.environ["LLM_MODEL"] = args.model
+    settings = Settings.from_env()
+    investigator = build_investigator(settings)
+    requests = [
+        (example.id, InvestigationRequest(question=example.question, focus=example.focus))
+        for example in EXAMPLES
+    ] + EXTRA
+    if args.only:
+        requests = [(name, request) for name, request in requests if name in args.only]
+    results: list[dict[str, Any]] = []
+    processed = 0
+    for name, request in requests:
+        if processed >= args.max_bytes:
+            results.append({"id": name, "skipped": "byte cap for this probe reached"})
+            continue
+        started = time.perf_counter()
+        response = investigator.investigate(request, uuid4())
+        elapsed = time.perf_counter() - started
+        processed += response.execution.processed_bytes or 0
+        results.append(
+            {
+                "id": name,
+                "status": response.status.value,
+                "intent": response.intent.value if response.intent else None,
+                "warnings": [warning.code.value for warning in response.warnings],
+                "tool_calls": response.execution.tool_calls,
+                "processed_bytes": response.execution.processed_bytes,
+                "latency_s": round(elapsed, 2),
+                "stages": [
+                    f"{stage.name}: {stage.detail}" if stage.detail else stage.name
+                    for stage in response.execution.stages
+                ],
+                "citation_failures": citation_failures(response),
+            }
+        )
+        print(f"{name}: {results[-1]['status']} in {elapsed:.1f} s", file=sys.stderr)
+    live = settings.live
+    assert live is not None
+    report = {
+        "suite": "live-probe",
+        "run_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "llm_model": live.llm_model,
+        "retrieval": "pgvector + keyword fallback" if live.database_url else "keyword",
+        "environment": f"Python {platform.python_version()} on {platform.system()} "
+        f"{platform.machine()}, Ollama local",
+        "processed_bytes": processed,
+        "latency_s": percentiles([r["latency_s"] for r in results if "latency_s" in r]),
+        "results": results,
+    }
+    report["summary_markdown"] = markdown(report)
+    RESULTS_DIR.mkdir(exist_ok=True)
+    stamp = report["run_at"].replace(":", "").replace("-", "")
+    path = RESULTS_DIR / f"live-probe-{stamp}.json"
+    path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    path.with_suffix(".md").write_text(report["summary_markdown"] + "\n", encoding="utf-8")
+    print(report["summary_markdown"])
+    print(f"\nWrote {path.relative_to(RESULTS_DIR.parents[1])}")
+    broken = [r for r in results if r.get("citation_failures")]
+    sys.exit(1 if broken else 0)
+
+
+def markdown(report: dict[str, Any]) -> str:
+    latency = report["latency_s"]
+    lines = [
+        f"# Live probe ({report['run_at']})",
+        "",
+        f"Planner and decider `{report['llm_model']}` on local Ollama; retrieval "
+        f"{report['retrieval']}; {report['environment']}. Sequential, one request each. "
+        f"p50 {latency['p50']} s, p95 {latency['p95']} s (n={latency['n']}). "
+        f"BigQuery processed {report['processed_bytes'] / 2**20:.1f} MiB in all.",
+        "",
+        "| Request | Status | Warnings | Intent | Jobs | MiB | Seconds | Stages |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for r in report["results"]:
+        if "skipped" in r:
+            lines.append(f"| {r['id']} | skipped: {r['skipped']} | | | | | | |")
+            continue
+        mib = (r["processed_bytes"] or 0) / 2**20
+        lines.append(
+            f"| {r['id']} | {r['status']} | {', '.join(r['warnings'])} | {r['intent']} "
+            f"| {r['tool_calls']} | {mib:.1f} "
+            f"| {r['latency_s']} | {'; '.join(r['stages'])} |"
+        )
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    main()

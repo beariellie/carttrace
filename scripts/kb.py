@@ -6,6 +6,7 @@ with the read-only DATABASE_URL and never runs these.
 Usage:
     uv run python -m scripts.kb validate
     uv run python -m scripts.kb migrate
+    uv run python -m scripts.kb create-reader   # login role for the app, from KB_READER_PASSWORD
     uv run python -m scripts.kb seed [--embedder ollama|hashing]
 """
 
@@ -16,10 +17,11 @@ from pathlib import Path
 
 from investigator.config import DEFAULT_KB_DIR, EMBEDDING_TIMEOUT_S
 from investigator.embeddings import Embedder, HashingEmbedder, OllamaEmbedder
-from investigator.kb_store import apply_migrations, seed
+from investigator.kb_store import apply_migrations, create_reader_login, seed
 from investigator.retrieval import load_corpus
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "migrations"
+READER_LOGIN = "kb_app"
 SEED_TIMEOUT_S = 60.0  # seeding embeds the whole corpus at once, outside any request
 
 
@@ -27,7 +29,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
-    parser.add_argument("command", choices=["validate", "migrate", "seed"])
+    parser.add_argument("command", choices=["validate", "migrate", "create-reader", "seed"])
     parser.add_argument("--embedder", choices=["ollama", "hashing"], default="ollama")
     args = parser.parse_args()
     chunks = load_corpus(Path(os.environ.get("KB_DIR", DEFAULT_KB_DIR)))
@@ -40,6 +42,13 @@ def main() -> None:
     if args.command == "migrate":
         applied = apply_migrations(conninfo, MIGRATIONS_DIR)
         print(f"Applied: {', '.join(applied) or 'nothing new'}.")
+        return
+    if args.command == "create-reader":
+        password = os.environ.get("KB_READER_PASSWORD")
+        if not password:
+            sys.exit("Set KB_READER_PASSWORD for the app's read-only login role.")
+        create_reader_login(conninfo, READER_LOGIN, password)
+        print(f"Login role {READER_LOGIN} can read the knowledge base and nothing else.")
         return
     report = seed(conninfo, chunks, _embedder(args.embedder))
     print(

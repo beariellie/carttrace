@@ -5,6 +5,9 @@ planner's inputs:
 
     uv run python -m eval.runner routes      # 24 route, metric and citation cases
     uv run python -m eval.runner retrieval   # 10 held-out definition paraphrases
+    uv run python -m eval.runner planners --models ollama:qwen3:4b ollama:qwen3:8b
+
+The planners suite compares planning models on the same prompt; see `eval/planners.py`.
 
 Expected values in `eval/cases.jsonl` were calculated by hand from the synthetic inputs,
 not by the application's metric code, and the citation check here is independent of the
@@ -72,7 +75,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
-    parser.add_argument("suite", choices=["routes", "retrieval"])
+    parser.add_argument("suite", choices=["routes", "retrieval", "planners"])
     parser.add_argument("--mode", choices=["fixture"], default="fixture")
     parser.add_argument(
         "--backend",
@@ -86,8 +89,21 @@ def main() -> None:
         action="store_true",
         help="retrieval suite only: exit non-zero below the 9/10 hit-rate target",
     )
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        default=["ollama:qwen3:4b"],
+        help="planners suite only: local models as ollama:<model>",
+    )
     args = parser.parse_args()
-    report = run_routes() if args.suite == "routes" else run_retrieval(args.backend, args.embedder)
+    if args.suite == "routes":
+        report = run_routes()
+    elif args.suite == "retrieval":
+        report = run_retrieval(args.backend, args.embedder)
+    else:
+        from eval.planners import run_planners
+
+        report = run_planners(args.models, read_jsonl, base_report, percentiles)
     path = write_report(report)
     print(report["summary_markdown"])
     print(f"\nWrote {path.relative_to(EVAL_DIR.parent)}")

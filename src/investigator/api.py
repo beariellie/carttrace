@@ -32,6 +32,7 @@ from investigator.contracts import (
     InvestigationResponse,
 )
 from investigator.graph import Investigator
+from investigator.planner import PlannerUnavailableError
 
 MAX_BODY_BYTES = 8 * 1024
 # Spec §8: per-process admission limits for the single-worker local app.
@@ -153,6 +154,13 @@ async def _warehouse_error(request: Request, exc: Exception) -> JSONResponse:
     return await _unexpected_error(request, exc)
 
 
+async def _planner_unavailable(request: Request, exc: Exception) -> JSONResponse:
+    logger.warning(
+        "planner unavailable", extra={"request_id": str(request_id_of(request)), "error": repr(exc)}
+    )
+    return _error(request, 503, "planner_unavailable", "The planning model is unavailable.")
+
+
 async def _unexpected_error(request: Request, exc: Exception) -> JSONResponse:
     logger.exception("unhandled error", extra={"request_id": str(request_id_of(request))})
     return _error(request, 500, "internal_error", "Unexpected server error.")
@@ -168,6 +176,7 @@ def create_app(
     app.add_exception_handler(RequestValidationError, _invalid_request)
     app.add_exception_handler(StarletteHTTPException, _http_error)
     app.add_exception_handler(WarehouseError, _warehouse_error)
+    app.add_exception_handler(PlannerUnavailableError, _planner_unavailable)
     app.add_exception_handler(Exception, _unexpected_error)
 
     @app.get("/healthz")

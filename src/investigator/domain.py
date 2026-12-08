@@ -62,6 +62,8 @@ class ClarifyReason(StrEnum):
     ROLLING_DATE = "rolling_date"
     NO_TOPIC = "no_topic"
     BREAKDOWN_NOT_ALLOWED = "breakdown_not_allowed"
+    CONFLICTING_DATES = "conflicting_dates"
+    UNREADABLE = "unreadable"
 
 
 class DrillDownChoice(StrEnum):
@@ -162,3 +164,4 @@ class DrillDownDecision:
 
     choice: DrillDownChoice
     reason: DrillDownReason
+    fallback: bool = False  # the rule decider stood in because the model failed
