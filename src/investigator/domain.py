@@ -36,6 +36,55 @@ class Breakdown(StrEnum):
     FIRST_USER_MEDIUM = "first_user_medium"
 
 
+class DefinitionTopic(StrEnum):
+    SESSIONS = "sessions"
+    PURCHASE_EVENTS = "purchase_events"
+    PURCHASE_REVENUE = "purchase_revenue"
+    FUNNEL = "funnel"
+    DEVICE = "device"
+    FIRST_USER_MEDIUM = "first_user_medium"
+    EXPORT_DATES = "export_dates"
+
+
+class Limit(StrEnum):
+    """Why a request is outside what the project can answer (spec §1)."""
+
+    IDENTIFIERS = "identifiers"
+    CAUSATION = "causation"
+    FORECAST = "forecast"
+    AD_SPEND = "ad_spend"
+    RAW_SQL = "raw_sql"
+    OUT_OF_SCOPE = "out_of_scope"
+
+
+class ClarifyReason(StrEnum):
+    NO_PERIOD = "no_period"
+    ROLLING_DATE = "rolling_date"
+    NO_TOPIC = "no_topic"
+    BREAKDOWN_NOT_ALLOWED = "breakdown_not_allowed"
+
+
+class DrillDownChoice(StrEnum):
+    DEVICE = Breakdown.DEVICE.value
+    FIRST_USER_MEDIUM = Breakdown.FIRST_USER_MEDIUM.value
+    DONE = "done"
+
+
+class DrillDownReason(StrEnum):
+    MATERIAL_CHANGE = "material_change"
+    REMAINING_DIMENSION = "remaining_dimension"
+    NO_MATERIAL_CHANGE = "no_material_change"
+    ENOUGH_EVIDENCE = "enough_evidence"
+
+
+class FunnelStage(StrEnum):
+    STARTED = "started"
+    VIEWED = "viewed"
+    CARTED = "carted"
+    CHECKED_OUT = "checked_out"
+    PURCHASED = "purchased"
+
+
 class MetricId(StrEnum):
     PURCHASE_EVENTS = "purchase_events"
     PURCHASE_REVENUE_USD = "purchase_revenue_usd"
@@ -102,3 +151,14 @@ class Plan:
     intent: Intent
     focus: DateWindow | None = None
     breakdown: Breakdown | None = None
+    topic: DefinitionTopic | None = None
+    limit: Limit | None = None
+    clarify: ClarifyReason | None = None
+
+
+@dataclass(frozen=True)
+class DrillDownDecision:
+    """One drill-down step chosen from verified aggregates (spec §5)."""
+
+    choice: DrillDownChoice
+    reason: DrillDownReason

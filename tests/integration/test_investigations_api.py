@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from investigator.api import MAX_BODY_BYTES, create_app
 from investigator.contracts import InvestigationRequest
 from investigator.domain import Mode, Plan
+from investigator.drilldown import RuleDrillDown
 from investigator.fixture import FixtureWarehouse
 from investigator.graph import Investigator
 
@@ -96,7 +97,9 @@ class ExplodingPlanner:
 
 
 def test_unexpected_errors_are_redacted() -> None:
-    investigator = Investigator(ExplodingPlanner(), FixtureWarehouse(), Mode.FIXTURE)
+    investigator = Investigator(
+        ExplodingPlanner(), FixtureWarehouse(), RuleDrillDown(), Mode.FIXTURE
+    )
     client = TestClient(create_app(investigator), raise_server_exceptions=False)
     response = post(client, {"question": "x", "focus": HOLIDAY})
     assert_error(response, 500, "internal_error")

@@ -9,7 +9,16 @@ from uuid import UUID
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
-from investigator.domain import Breakdown, DateWindow, Intent, MetricId, Mode, Status
+from investigator.domain import (
+    Breakdown,
+    DateWindow,
+    DefinitionTopic,
+    FunnelStage,
+    Intent,
+    MetricId,
+    Mode,
+    Status,
+)
 
 MAX_QUESTION_CHARS = 600
 
@@ -74,6 +83,18 @@ class RowField(StrEnum):
     BASELINE = "baseline"
     DELTA = "delta"
     RELATIVE_CHANGE_PCT = "relative_change_pct"
+    PURCHASE_EVENTS_FOCUS = "purchase_events_focus"
+    PURCHASE_EVENTS_BASELINE = "purchase_events_baseline"
+    PURCHASE_EVENTS_DELTA = "purchase_events_delta"
+    REVENUE_USD_FOCUS = "revenue_usd_focus"
+    REVENUE_USD_BASELINE = "revenue_usd_baseline"
+    REVENUE_USD_DELTA = "revenue_usd_delta"
+    FOCUS_STEP_RATE_PCT = "focus_step_rate_pct"
+    BASELINE_STEP_RATE_PCT = "baseline_step_rate_pct"
+    STEP_RATE_CHANGE_PP = "step_rate_change_pp"
+    FOCUS_CUMULATIVE_RATE_PCT = "focus_cumulative_rate_pct"
+    BASELINE_CUMULATIVE_RATE_PCT = "baseline_cumulative_rate_pct"
+    CUMULATIVE_RATE_CHANGE_PP = "cumulative_rate_change_pp"
 
 
 class Ref(StrictModel):
@@ -118,6 +139,65 @@ class OverviewEvidence(StrictModel):
     quality: OverviewQuality
 
 
+class BreakdownRow(StrictModel):
+    """One controlled bucket for both periods. Revenue is null when every amount is missing."""
+
+    bucket: str
+    purchase_events_focus: int
+    purchase_events_baseline: int
+    purchase_events_delta: int
+    revenue_usd_focus: Decimal | None
+    revenue_usd_baseline: Decimal | None
+    revenue_usd_delta: Decimal | None
+
+
+class BreakdownQuality(StrictModel):
+    missing_revenue_rows: PeriodCounts
+
+
+class BreakdownEvidence(StrictModel):
+    id: str
+    kind: Literal["breakdown"] = "breakdown"
+    template_version: str
+    dimension: Breakdown
+    label: str
+    rows: list[BreakdownRow]
+    quality: BreakdownQuality
+
+
+class FunnelRow(StrictModel):
+    """One stage: session counts, and rates as percentages (null when undefined)."""
+
+    stage: FunnelStage
+    focus: int
+    baseline: int
+    delta: int
+    focus_step_rate_pct: Decimal | None
+    baseline_step_rate_pct: Decimal | None
+    step_rate_change_pp: Decimal | None
+    focus_cumulative_rate_pct: Decimal | None
+    baseline_cumulative_rate_pct: Decimal | None
+    cumulative_rate_change_pp: Decimal | None
+
+
+class FunnelQuality(StrictModel):
+    purchase_sessions_skipping_stage: PeriodCounts
+    invalid_key_events: PeriodCounts
+
+
+class FunnelEvidence(StrictModel):
+    id: str
+    kind: Literal["funnel"] = "funnel"
+    template_version: str
+    rows: list[FunnelRow]
+    quality: FunnelQuality
+
+
+Evidence = Annotated[
+    OverviewEvidence | BreakdownEvidence | FunnelEvidence, Field(discriminator="kind")
+]
+
+
 class Source(StrictModel):
     id: str
     kind: Literal["dataset", "document"]
@@ -130,6 +210,11 @@ class WarningCode(StrEnum):
     PARTIAL_REVENUE_COVERAGE = "partial_revenue_coverage"
     DUPLICATE_TRANSACTION_ROWS = "duplicate_transaction_rows"
     BREAKDOWN_UNAVAILABLE = "breakdown_unavailable"
+    DRILL_DOWN_REJECTED = "drill_down_rejected"
+    FUNNEL_RULES = "funnel_rules"
+    PURCHASE_SESSIONS_SKIPPING_STAGE = "purchase_sessions_skipping_stage"
+    LOW_VOLUME_FUNNEL = "low_volume_funnel"
+    ATTRIBUTION_SCOPE = "attribution_scope"
 
 
 class ResponseWarning(StrictModel):
@@ -145,6 +230,7 @@ class StageStatus(StrEnum):
 class Stage(StrictModel):
     name: str
     status: StageStatus
+    detail: str | None = None
 
 
 class Execution(StrictModel):
@@ -162,10 +248,39 @@ class InvestigationResponse(StrictModel):
     baseline: Window | None
     answer: str
     claims: list[Claim]
-    evidence: list[OverviewEvidence]
+    evidence: list[Evidence]
     sources: list[Source]
     warnings: list[ResponseWarning]
     execution: Execution
+
+
+class Example(StrictModel):
+    id: str
+    question: str
+    focus: Window | None = None
+    breakdown: Breakdown | None = None
+
+
+class MetricInfo(StrictModel):
+    id: MetricId
+    label: str
+    unit: Unit
+
+
+class DimensionInfo(StrictModel):
+    id: Breakdown
+    label: str
+    buckets: list[str]
+
+
+class Catalog(StrictModel):
+    mode: Mode
+    coverage: Window
+    max_focus_days: int
+    metrics: list[MetricInfo]
+    dimensions: list[DimensionInfo]
+    definition_topics: list[DefinitionTopic]
+    examples: list[Example]
 
 
 class ErrorBody(StrictModel):

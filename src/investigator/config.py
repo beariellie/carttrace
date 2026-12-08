@@ -4,6 +4,7 @@ import os
 from dataclasses import dataclass
 
 from investigator.domain import Mode
+from investigator.drilldown import RuleDrillDown
 from investigator.fixture import FixturePlanner, FixtureWarehouse
 from investigator.graph import Investigator
 
@@ -31,4 +32,9 @@ def build_investigator(settings: Settings) -> Investigator:
         raise ConfigError(
             "Live mode needs the BigQuery and model adapters, which are not built yet."
         )
-    return Investigator(planner=FixturePlanner(), warehouse=FixtureWarehouse(), mode=settings.mode)
+    return Investigator(
+        planner=FixturePlanner(),
+        warehouse=FixtureWarehouse(),
+        decider=RuleDrillDown(),
+        mode=settings.mode,
+    )

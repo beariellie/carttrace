@@ -1,59 +1,66 @@
-"""Turn verified analytics results into evidence rows, cited claims and warnings.
+"""Turn verified analytics results into evidence rows, and check results and citations.
 
-Every number in a sentence comes from an evidence row. The model never writes one.
+Evidence rows hold exact values. Rounding happens only where a row stores a percentage,
+and those are always computed from unrounded counts and amounts first.
 """
 
 from decimal import Decimal
 
-from investigator.analytics.contracts import OverviewResult, OverviewTotals
+from investigator.analytics.contracts import (
+    BreakdownResult,
+    BucketTotals,
+    FunnelResult,
+    OverviewResult,
+    Period,
+)
 from investigator.analytics.metrics import Amount, delta, relative_change_pct
+from investigator.catalog import DIMENSION_LABELS
 from investigator.contracts import (
+    BreakdownEvidence,
+    BreakdownQuality,
+    BreakdownRow,
     Claim,
+    Evidence,
+    FunnelEvidence,
+    FunnelQuality,
+    FunnelRow,
     OverviewEvidence,
     OverviewQuality,
     OverviewRow,
     PeriodCounts,
-    Ref,
-    ResponseWarning,
-    RowField,
     Source,
     Unit,
-    WarningCode,
 )
-from investigator.domain import ComparisonWindows, MetricId
+from investigator.domain import FunnelStage, MetricId
 
-GA4_SAMPLE = Source(
-    id="ga4_sample",
-    kind="dataset",
-    title="Google Merchandise Store GA4 export (obfuscated public sample)",
-    url="https://developers.google.com/analytics/bigquery/web-ecommerce-demo-dataset",
-)
-
-# Relative changes are serialised to 0.01 pp: deltas are computed unrounded first.
+# Percentages are serialised to 0.01; they are computed unrounded first.
 PCT_PLACES = Decimal("0.01")
+HUNDRED = Decimal(100)
 
-METRIC_LABELS = {
-    MetricId.PURCHASE_REVENUE_USD: "Purchase revenue",
-    MetricId.PURCHASE_EVENTS: "Purchase events",
-    MetricId.SESSIONS: "Sessions",
-}
+type Row = OverviewRow | BreakdownRow | FunnelRow
 
 
 class CitationError(ValueError):
     """A claim points at evidence that this request did not produce."""
 
 
+class VerificationError(ValueError):
+    """A result disagrees with the rest of this request's verified evidence."""
+
+
 def overview_evidence(result: OverviewResult, evidence_id: str) -> OverviewEvidence:
     focus, baseline = result.focus, result.baseline
     rows = [
-        _row(
+        _overview_row(
             MetricId.PURCHASE_REVENUE_USD,
             Unit.USD,
             focus.purchase_revenue_usd,
             baseline.purchase_revenue_usd,
         ),
-        _row(MetricId.PURCHASE_EVENTS, Unit.COUNT, focus.purchase_events, baseline.purchase_events),
-        _row(MetricId.SESSIONS, Unit.COUNT, focus.sessions, baseline.sessions),
+        _overview_row(
+            MetricId.PURCHASE_EVENTS, Unit.COUNT, focus.purchase_events, baseline.purchase_events
+        ),
+        _overview_row(MetricId.SESSIONS, Unit.COUNT, focus.sessions, baseline.sessions),
     ]
     quality = OverviewQuality(
         missing_revenue_rows=PeriodCounts(
@@ -71,106 +78,167 @@ def overview_evidence(result: OverviewResult, evidence_id: str) -> OverviewEvide
     )
 
 
-def _row(
+def _overview_row(
     metric: MetricId, unit: Unit, focus: Amount | None, baseline: Amount | None
 ) -> OverviewRow:
-    pct = relative_change_pct(focus, baseline)
     return OverviewRow(
         metric=metric,
         unit=unit,
         focus=focus,
         baseline=baseline,
         delta=delta(focus, baseline),
-        relative_change_pct=None if pct is None else pct.quantize(PCT_PLACES),
+        relative_change_pct=_rounded(relative_change_pct(focus, baseline)),
     )
 
 
-def overview_claims(evidence: OverviewEvidence, revenue_complete: bool) -> list[Claim]:
-    """One claim per metric, each citing the row and field its number comes from."""
-    claims = []
-    for number, row in enumerate(evidence.rows, start=1):
-        text = _change_sentence(row)
-        if row.metric is MetricId.PURCHASE_REVENUE_USD and not revenue_complete:
-            text += " Some purchase amounts are missing, so this uses recorded amounts only."
-        field = RowField.DELTA if row.delta is not None else None
-        ref = Ref(source_id=evidence.id, row_key=row.metric, field=field)
-        claims.append(Claim(claim_id=f"C{number}", text=text, refs=[ref]))
-    return claims
-
-
-def _change_sentence(row: OverviewRow) -> str:
-    label = METRIC_LABELS[row.metric]
-    if row.delta is None:
-        return f"{label} cannot be compared because every amount is missing in a period."
-    if row.delta == 0:
-        return f"{label} stayed at {_format(row.focus, row.unit)}."
-    direction = "rose" if row.delta > 0 else "fell"
-    # Recompute from unrounded values: rounding the 0.01-rounded row value again could flip a digit.
-    exact_pct = relative_change_pct(row.focus, row.baseline)
-    pct = "" if exact_pct is None else f" ({abs(exact_pct):.1f}%)"
-    return (
-        f"{label} {direction} by {_format(abs(row.delta), row.unit)}{pct}, "
-        f"from {_format(row.baseline, row.unit)} to {_format(row.focus, row.unit)}."
-    )
-
-
-def _format(value: Amount | None, unit: Unit) -> str:
-    if value is None:
-        return "n/a"
-    return f"${value:,.2f}" if unit is Unit.USD else f"{value:,}"
-
-
-def overview_warnings(result: OverviewResult) -> list[ResponseWarning]:
-    warnings = []
-    focus, baseline = result.focus, result.baseline
-    if not (focus.revenue_complete and baseline.revenue_complete):
-        warnings.append(_missing_revenue_warning(focus, baseline))
-    duplicates = focus.duplicate_transaction_rows + baseline.duplicate_transaction_rows
-    if duplicates:
-        warnings.append(
-            ResponseWarning(
-                code=WarningCode.DUPLICATE_TRANSACTION_ROWS,
-                message=(
-                    f"{duplicates} purchase rows repeat a transaction ID already counted "
-                    f"({focus.duplicate_transaction_rows} focus, "
-                    f"{baseline.duplicate_transaction_rows} baseline). Purchase events and "
-                    "revenue count every row, as GA4 reports do."
-                ),
-            )
+def breakdown_evidence(result: BreakdownResult, evidence_id: str) -> BreakdownEvidence:
+    pairs = list(zip(result.focus, result.baseline, strict=True))
+    quality = BreakdownQuality(
+        missing_revenue_rows=PeriodCounts(
+            focus=sum(bucket.missing_revenue_rows for bucket in result.focus),
+            baseline=sum(bucket.missing_revenue_rows for bucket in result.baseline),
         )
-    return warnings
+    )
+    return BreakdownEvidence(
+        id=evidence_id,
+        template_version=result.template_version,
+        dimension=result.dimension,
+        label=DIMENSION_LABELS[result.dimension],
+        rows=[_bucket_row(focus, baseline) for focus, baseline in pairs],
+        quality=quality,
+    )
 
 
-def _missing_revenue_warning(focus: OverviewTotals, baseline: OverviewTotals) -> ResponseWarning:
-    return ResponseWarning(
-        code=WarningCode.PARTIAL_REVENUE_COVERAGE,
-        message=(
-            f"Purchase rows without a revenue amount: {focus.missing_revenue_rows} in focus, "
-            f"{baseline.missing_revenue_rows} in baseline. Revenue uses recorded amounts only."
+def _bucket_row(focus: BucketTotals, baseline: BucketTotals) -> BreakdownRow:
+    revenue_delta = delta(focus.purchase_revenue_usd, baseline.purchase_revenue_usd)
+    return BreakdownRow(
+        bucket=focus.bucket,
+        purchase_events_focus=focus.purchase_events,
+        purchase_events_baseline=baseline.purchase_events,
+        purchase_events_delta=focus.purchase_events - baseline.purchase_events,
+        revenue_usd_focus=focus.purchase_revenue_usd,
+        revenue_usd_baseline=baseline.purchase_revenue_usd,
+        revenue_usd_delta=None if revenue_delta is None else Decimal(revenue_delta),
+    )
+
+
+def funnel_evidence(result: FunnelResult, evidence_id: str) -> FunnelEvidence:
+    focus, baseline = result.focus, result.baseline
+    rows = [
+        _stage_row(stage, index, focus.stages, baseline.stages)
+        for index, stage in enumerate(FunnelStage)
+    ]
+    quality = FunnelQuality(
+        purchase_sessions_skipping_stage=PeriodCounts(
+            focus=focus.purchase_sessions_skipping_stage,
+            baseline=baseline.purchase_sessions_skipping_stage,
+        ),
+        invalid_key_events=PeriodCounts(
+            focus=focus.invalid_key_events, baseline=baseline.invalid_key_events
         ),
     )
-
-
-def describe_windows(windows: ComparisonWindows) -> str:
-    focus, baseline = windows.focus, windows.baseline
-    return (
-        f"Focus {focus.start} to {focus.end} compared with baseline "
-        f"{baseline.start} to {baseline.end} (GA4 export dates, UTC)."
+    return FunnelEvidence(
+        id=evidence_id, template_version=result.template_version, rows=rows, quality=quality
     )
 
 
-def verify_citations(claims: list[Claim], evidence: list[OverviewEvidence]) -> None:
-    """Check that every reference resolves to a non-null value in this request's evidence."""
-    rows = {(item.id, row.metric.value): row for item in evidence for row in item.rows}
-    evidence_ids = {item.id for item in evidence}
+def step_rate_pct(stages: tuple[int, ...], index: int) -> Decimal | None:
+    """Unrounded share of the previous stage that reached this one; None for the first stage."""
+    return None if index == 0 else _rate(stages[index], stages[index - 1])
+
+
+def _stage_row(
+    stage: FunnelStage, index: int, focus: tuple[int, ...], baseline: tuple[int, ...]
+) -> FunnelRow:
+    focus_step, baseline_step = step_rate_pct(focus, index), step_rate_pct(baseline, index)
+    focus_total, baseline_total = _rate(focus[index], focus[0]), _rate(baseline[index], baseline[0])
+    return FunnelRow(
+        stage=stage,
+        focus=focus[index],
+        baseline=baseline[index],
+        delta=focus[index] - baseline[index],
+        focus_step_rate_pct=_rounded(focus_step),
+        baseline_step_rate_pct=_rounded(baseline_step),
+        step_rate_change_pp=_rounded(_difference(focus_step, baseline_step)),
+        focus_cumulative_rate_pct=_rounded(focus_total),
+        baseline_cumulative_rate_pct=_rounded(baseline_total),
+        cumulative_rate_change_pp=_rounded(_difference(focus_total, baseline_total)),
+    )
+
+
+def _rate(count: int, denominator: int) -> Decimal | None:
+    return None if denominator == 0 else HUNDRED * count / denominator
+
+
+def _difference(focus: Decimal | None, baseline: Decimal | None) -> Decimal | None:
+    return None if focus is None or baseline is None else focus - baseline
+
+
+def _rounded(value: Decimal | None) -> Decimal | None:
+    return None if value is None else value.quantize(PCT_PLACES)
+
+
+def verify_breakdown(overview: OverviewResult, breakdown: BreakdownResult) -> None:
+    """Buckets must cover the same periods and add up to the overview's totals exactly."""
+    if breakdown.windows != overview.windows:
+        raise VerificationError("the breakdown covers different periods than the overview")
+    for period in Period:
+        buckets: tuple[BucketTotals, ...] = getattr(breakdown, period)
+        totals = getattr(overview, period)
+        sums = (
+            sum(bucket.purchase_events for bucket in buckets),
+            sum((bucket.recorded_revenue_usd for bucket in buckets), Decimal(0)),
+            sum(bucket.missing_revenue_rows for bucket in buckets),
+        )
+        expected = (
+            totals.purchase_events,
+            totals.recorded_revenue_usd,
+            totals.missing_revenue_rows,
+        )
+        if sums != expected:
+            raise VerificationError(f"the {period} buckets do not add up to the overview")
+
+
+def verify_funnel(overview: OverviewResult, funnel: FunnelResult) -> None:
+    """The funnel must cover the same periods and start from the overview's sessions."""
+    if funnel.windows != overview.windows:
+        raise VerificationError("the funnel covers different periods than the overview")
+    for period in Period:
+        if getattr(funnel, period).started != getattr(overview, period).sessions:
+            raise VerificationError(f"{period} funnel starts differ from the overview sessions")
+
+
+def verify_citations(claims: list[Claim], evidence: list[Evidence], sources: list[Source]) -> None:
+    """Every reference must resolve to this request's evidence or sources, down to a value."""
+    rows = {(item.id, row_key(row)): row for item in evidence for row in item.rows}
+    known = {item.id for item in evidence} | {source.id for source in sources}
+    claim_ids = [claim.claim_id for claim in claims]
+    if len(set(claim_ids)) != len(claim_ids):
+        raise CitationError("claim IDs must be unique")
     for claim in claims:
         for ref in claim.refs:
-            if ref.source_id not in evidence_ids:
-                raise CitationError(f"{claim.claim_id} cites unknown evidence {ref.source_id}")
+            if ref.source_id not in known:
+                raise CitationError(f"{claim.claim_id} cites unknown source {ref.source_id}")
             if ref.row_key is None:
+                if ref.field is not None:
+                    raise CitationError(f"{claim.claim_id} cites a field without a row")
                 continue
             row = rows.get((ref.source_id, ref.row_key))
             if row is None:
                 raise CitationError(f"{claim.claim_id} cites unknown row {ref.row_key}")
-            if ref.field is not None and getattr(row, ref.field.value) is None:
+            if ref.field is None:
+                continue
+            if ref.field.value not in type(row).model_fields:
+                raise CitationError(f"{claim.claim_id} cites {ref.field.value}, not in its row")
+            if getattr(row, ref.field.value) is None:
                 raise CitationError(f"{claim.claim_id} cites an empty {ref.field.value}")
+
+
+def row_key(row: Row) -> str:
+    match row:
+        case OverviewRow():
+            return row.metric.value
+        case BreakdownRow():
+            return row.bucket
+        case FunnelRow():
+            return row.stage.value

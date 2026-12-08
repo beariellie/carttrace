@@ -2,71 +2,112 @@
 
 The graph only routes. Planning, analytics, evidence and rendering live in their own modules
 and are reached through ports, so fixture and live adapters share this exact code path.
+
+Routes: clarify and unsupported stop after planning; definition answers from the catalog
+with no warehouse job; funnel runs the overview and the funnel; compare runs the overview,
+then the named breakdown or a bounded drill-down loop. The loop asks a decider for the next
+dimension and stops when it says done, both dimensions have run, or the request reaches
+its decision, job or time limit. Every route ends at END.
 """
 
 import operator
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Annotated, Protocol, TypedDict
 from uuid import UUID
 
 from langgraph.graph import END, START, StateGraph
 
 from investigator.analytics.contracts import (
+    BreakdownResult,
     DataUnavailableError,
+    FunnelResult,
     OverviewResult,
     QueryBudget,
+    QueryBudgetError,
+    QueryTimeoutError,
     Warehouse,
+    WarehouseError,
+)
+from investigator.catalog import (
+    CLARIFY_MESSAGES,
+    DIMENSION_LABELS,
+    EXAMPLE_HINT,
+    GA4_SAMPLE,
+    LIMIT_MESSAGES,
+    SUGGESTION,
+    definition_sources,
 )
 from investigator.contracts import (
+    BreakdownEvidence,
     Claim,
+    Evidence,
     Execution,
+    FunnelEvidence,
     InvestigationRequest,
     InvestigationResponse,
     OverviewEvidence,
     ResponseWarning,
+    Source,
     Stage,
     StageStatus,
     WarningCode,
     Window,
 )
 from investigator.domain import (
-    EXAMPLE_FOCUS,
+    Breakdown,
+    ClarifyReason,
     ComparisonWindows,
+    DrillDownChoice,
+    DrillDownDecision,
     Intent,
+    Limit,
     Mode,
     Plan,
     Status,
     WindowError,
 )
+from investigator.drilldown import DrillDownContext
 from investigator.evidence import (
-    GA4_SAMPLE,
-    describe_windows,
-    overview_claims,
+    VerificationError,
+    breakdown_evidence,
+    funnel_evidence,
     overview_evidence,
-    overview_warnings,
+    verify_breakdown,
     verify_citations,
+    verify_funnel,
+)
+from investigator.render import (
+    answer_text,
+    breakdown_claims,
+    breakdown_unavailable,
+    breakdown_warnings,
+    definition_claims,
+    funnel_claims,
+    funnel_warnings,
+    number_claims,
+    overview_claims,
+    overview_warnings,
 )
 
 RECURSION_LIMIT = 12
 # Spec §8: external operations must finish by second 57 of the 60-second request deadline.
 WAREHOUSE_DEADLINE_S = 57.0
-EXAMPLE_HINT = f"For example: {EXAMPLE_FOCUS.start} to {EXAMPLE_FOCUS.end}."
-CLARIFY_MESSAGE = (
-    f"Which period should I investigate? Pick a focus period of 1–31 days. {EXAMPLE_HINT}"
-)
+# Spec §5: the drill-down loop makes at most 2 decision calls.
+MAX_DECISION_CALLS = 2
 SYNTHETIC_WARNING = ResponseWarning(
     code=WarningCode.SYNTHETIC_FIXTURE,
     message="Synthetic demo: these figures are made up to show the flow, not real results.",
-)
-BREAKDOWN_WARNING = ResponseWarning(
-    code=WarningCode.BREAKDOWN_UNAVAILABLE,
-    message="Breakdowns are not available yet, so only the overview was run.",
 )
 
 
 class Planner(Protocol):
     def plan(self, request: InvestigationRequest) -> Plan: ...
+
+
+class DrillDownDecider(Protocol):
+    def decide(self, context: DrillDownContext) -> DrillDownDecision: ...
 
 
 class InvestigationState(TypedDict, total=False):
@@ -75,10 +116,17 @@ class InvestigationState(TypedDict, total=False):
     plan: Plan
     windows: ComparisonWindows
     overview: OverviewResult
+    breakdowns: Annotated[list[BreakdownResult], operator.add]
+    attempted: Annotated[list[Breakdown], operator.add]
+    pending: Breakdown | None
+    decisions: int
+    loop_done: bool
+    funnel: FunnelResult
     status: Status
     answer: str
     claims: list[Claim]
-    evidence: list[OverviewEvidence]
+    evidence: list[Evidence]
+    sources: list[Source]
     warnings: Annotated[list[ResponseWarning], operator.add]
     stages: Annotated[list[Stage], operator.add]
 
@@ -91,15 +139,27 @@ def _stop(stage: str, status: Status, answer: str) -> InvestigationState:
     }
 
 
-def _ok(stage: str) -> list[Stage]:
-    return [Stage(name=stage, status=StageStatus.OK)]
+def _clarify(reason: ClarifyReason) -> InvestigationState:
+    return _stop("plan", Status.NEEDS_CLARIFICATION, CLARIFY_MESSAGES[reason])
 
 
-def _end_if_stopped(next_node: str) -> Callable[[InvestigationState], str]:
-    def route(state: InvestigationState) -> str:
-        return END if "status" in state else next_node
+def _ok(stage: str, detail: str | None = None) -> list[Stage]:
+    return [Stage(name=stage, status=StageStatus.OK, detail=detail)]
 
-    return route
+
+def _failure_reason(error: Exception) -> str:
+    """Public wording for why a secondary result is missing. Internals stay in the logs."""
+    match error:
+        case QueryBudgetError():
+            return "the request reached its query budget."
+        case QueryTimeoutError():
+            return "it did not finish before the deadline."
+        case VerificationError():
+            return "its totals did not reconcile with the overview."
+        case DataUnavailableError():
+            return "data is unavailable for this period."
+        case _:
+            return "the query failed."
 
 
 class Investigator:
@@ -109,20 +169,21 @@ class Investigator:
         self,
         planner: Planner,
         warehouse: Warehouse,
+        decider: DrillDownDecider,
         mode: Mode,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._planner = planner
         self._warehouse = warehouse
-        self._mode = mode
+        self._decider = decider
+        self.mode = mode
         self._clock = clock
         self._graph = self._build()
 
     def investigate(self, request: InvestigationRequest, request_id: UUID) -> InvestigationResponse:
-        budget = QueryBudget.starting_now(WAREHOUSE_DEADLINE_S, self._clock)
         initial: InvestigationState = {
             "request": request,
-            "budget": budget,
+            "budget": QueryBudget.starting_now(WAREHOUSE_DEADLINE_S, self._clock),
             "warnings": [],
             "stages": [],
         }
@@ -131,52 +192,139 @@ class Investigator:
 
     def _build(self):
         builder = StateGraph(InvestigationState)
-        builder.add_node("plan", self._plan)
-        builder.add_node("execute", self._execute)
-        builder.add_node("render", self._render)
+        for name, node in [
+            ("plan", self._plan),
+            ("define", self._define),
+            ("overview", self._overview),
+            ("decide", self._decide),
+            ("breakdown", self._breakdown),
+            ("funnel", self._funnel),
+            ("render", self._render),
+        ]:
+            builder.add_node(name, node)
         builder.add_edge(START, "plan")
-        builder.add_conditional_edges("plan", _end_if_stopped("execute"), ["execute", END])
-        builder.add_conditional_edges("execute", _end_if_stopped("render"), ["render", END])
+        builder.add_conditional_edges("plan", _after_plan, ["define", "overview", END])
+        builder.add_edge("define", END)
+        builder.add_conditional_edges(
+            "overview", _after_overview, ["funnel", "breakdown", "decide", END]
+        )
+        builder.add_conditional_edges("decide", _after_decide, ["breakdown", "render"])
+        builder.add_conditional_edges("breakdown", _after_breakdown, ["decide", "render"])
+        builder.add_conditional_edges("funnel", _after_funnel, ["render", END])
         builder.add_edge("render", END)
         return builder.compile()
 
     def _plan(self, state: InvestigationState) -> InvestigationState:
         plan = self._planner.plan(state["request"])
-        if plan.intent not in (Intent.COMPARE, Intent.CLARIFY):
-            raise NotImplementedError(f"the {plan.intent} route is not built yet")
-        if plan.intent is Intent.CLARIFY or plan.focus is None:
-            return {"plan": plan, **_stop("plan", Status.NEEDS_CLARIFICATION, CLARIFY_MESSAGE)}
-        try:
-            windows = ComparisonWindows.for_focus(plan.focus)
-        except WindowError as error:
-            answer = f"{error} {EXAMPLE_HINT}"
-            return {"plan": plan, **_stop("plan", Status.NEEDS_CLARIFICATION, answer)}
-        return {"plan": plan, "windows": windows, "stages": _ok("plan")}
+        return {"plan": plan, **_validate(plan)}
 
-    def _execute(self, state: InvestigationState) -> InvestigationState:
+    def _define(self, state: InvestigationState) -> InvestigationState:
+        topic = state["plan"].topic
+        assert topic is not None  # _validate guarantees it
+        sources = list(definition_sources(topic))
+        claims = number_claims(definition_claims(topic))
+        verify_citations(claims, [], sources)
+        return {
+            "status": Status.COMPLETE,
+            "answer": answer_text(None, claims),
+            "claims": claims,
+            "sources": sources,
+            "stages": _ok("define", topic),
+        }
+
+    def _overview(self, state: InvestigationState) -> InvestigationState:
         try:
             overview = self._warehouse.get_overview(state["windows"], state["budget"])
         except DataUnavailableError as error:
-            return _stop("execute", Status.INSUFFICIENT_DATA, str(error))
-        return {"overview": overview, "stages": _ok("execute")}
+            return _stop("overview", Status.INSUFFICIENT_DATA, str(error))
+        return {"overview": overview, "stages": _ok("overview")}
+
+    def _decide(self, state: InvestigationState) -> InvestigationState:
+        attempted = state.get("attempted", [])
+        remaining = tuple(dimension for dimension in Breakdown if dimension not in attempted)
+        decisions = state.get("decisions", 0)
+        stop = _loop_limit(remaining, decisions, state["budget"])
+        if stop:
+            return {"loop_done": True, "stages": _ok("decide", f"stopped: {stop}")}
+        gathered = _gather(state)
+        context = DrillDownContext(gathered.overview, tuple(gathered.breakdowns), remaining)
+        decision = self._decider.decide(context)
+        detail = f"{decision.choice} ({decision.reason})"
+        if decision.choice is DrillDownChoice.DONE:
+            return {"decisions": decisions + 1, "loop_done": True, "stages": _ok("decide", detail)}
+        choice = Breakdown(decision.choice.value)
+        if choice not in remaining:
+            return {
+                "decisions": decisions + 1,
+                "loop_done": True,
+                "warnings": [_rejected(choice)],
+                "stages": [Stage(name="decide", status=StageStatus.STOPPED, detail=detail)],
+            }
+        return {"decisions": decisions + 1, "pending": choice, "stages": _ok("decide", detail)}
+
+    def _breakdown(self, state: InvestigationState) -> InvestigationState:
+        dimension = state.get("pending") or state["plan"].breakdown
+        assert dimension is not None  # routed here only with a dimension to run
+        try:
+            result = self._warehouse.get_breakdown(state["windows"], dimension, state["budget"])
+            verify_breakdown(state["overview"], result)
+        except (WarehouseError, VerificationError) as error:
+            warning = breakdown_unavailable(DIMENSION_LABELS[dimension], _failure_reason(error))
+            return {
+                "attempted": [dimension],
+                "pending": None,
+                "loop_done": True,
+                "warnings": [warning],
+                "stages": [Stage(name="breakdown", status=StageStatus.STOPPED, detail=dimension)],
+            }
+        return {
+            "breakdowns": [result],
+            "attempted": [dimension],
+            "pending": None,
+            "stages": _ok("breakdown", dimension),
+        }
+
+    def _funnel(self, state: InvestigationState) -> InvestigationState:
+        try:
+            funnel = self._warehouse.get_funnel(state["windows"], state["budget"])
+        except DataUnavailableError as error:
+            return _stop("funnel", Status.INSUFFICIENT_DATA, str(error))
+        verify_funnel(state["overview"], funnel)
+        if funnel.focus.started == 0 or funnel.baseline.started == 0:
+            answer = (
+                "No valid sessions started in one of the periods, so the funnel can't be compared."
+            )
+            return _stop("funnel", Status.INSUFFICIENT_DATA, answer)
+        return {"funnel": funnel, "stages": _ok("funnel")}
 
     def _render(self, state: InvestigationState) -> InvestigationState:
+        gathered = _gather(state)
         overview = state["overview"]
-        evidence = overview_evidence(overview, evidence_id="E1")
-        revenue_complete = overview.focus.revenue_complete and overview.baseline.revenue_complete
-        claims = overview_claims(evidence, revenue_complete)
-        verify_citations(claims, [evidence])
         warnings = overview_warnings(overview)
-        status = Status.COMPLETE if revenue_complete else Status.PARTIAL
-        if state["plan"].breakdown is not None:
-            warnings.append(BREAKDOWN_WARNING)
-            status = Status.PARTIAL
-        answer = " ".join([describe_windows(overview.windows), *(claim.text for claim in claims)])
+        if gathered.funnel is not None:
+            drafts = funnel_claims(gathered.funnel)
+            warnings += funnel_warnings(gathered.funnel)
+            status = Status.COMPLETE
+        else:
+            revenue_complete = (
+                overview.focus.revenue_complete and overview.baseline.revenue_complete
+            )
+            drafts = overview_claims(gathered.overview, revenue_complete)
+            for item in gathered.breakdowns:
+                drafts += breakdown_claims(item, gathered.overview)
+                warnings += breakdown_warnings(item)
+            failed = len(state.get("attempted", [])) > len(state.get("breakdowns", []))
+            status = Status.COMPLETE if revenue_complete and not failed else Status.PARTIAL
+        claims = number_claims(drafts)
+        sources = [GA4_SAMPLE]
+        evidence = gathered.items()
+        verify_citations(claims, evidence, sources)
         return {
             "status": status,
-            "answer": answer,
+            "answer": answer_text(state["windows"], claims),
             "claims": claims,
-            "evidence": [evidence],
+            "evidence": evidence,
+            "sources": sources,
             "warnings": warnings,
             "stages": _ok("render"),
         }
@@ -184,21 +332,20 @@ class Investigator:
     def _response(self, state: InvestigationState, request_id: UUID) -> InvestigationResponse:
         windows = state.get("windows")
         plan = state.get("plan")
-        evidence = state.get("evidence", [])
         budget = state["budget"]
-        live = self._mode is Mode.LIVE
+        live = self.mode is Mode.LIVE
         synthetic = [] if live else [SYNTHETIC_WARNING]
         return InvestigationResponse(
             request_id=request_id,
-            mode=self._mode,
+            mode=self.mode,
             status=state["status"],
             intent=plan.intent if plan else None,
             focus=Window.of(windows.focus) if windows else None,
             baseline=Window.of(windows.baseline) if windows else None,
             answer=state["answer"],
             claims=state.get("claims", []),
-            evidence=evidence,
-            sources=[GA4_SAMPLE] if evidence else [],
+            evidence=state.get("evidence", []),
+            sources=state.get("sources", []),
             warnings=synthetic + state["warnings"],
             execution=Execution(
                 stages=state["stages"],
@@ -206,3 +353,100 @@ class Investigator:
                 processed_bytes=budget.processed_bytes if live else None,
             ),
         )
+
+
+def _validate(plan: Plan) -> InvestigationState:
+    """Server-side checks on the planner's output (spec §5, step 2)."""
+    match plan.intent:
+        case Intent.CLARIFY:
+            return _clarify(plan.clarify or ClarifyReason.NO_PERIOD)
+        case Intent.UNSUPPORTED:
+            answer = f"{LIMIT_MESSAGES[plan.limit or Limit.OUT_OF_SCOPE]} {SUGGESTION}"
+            return _stop("plan", Status.UNSUPPORTED, answer)
+        case Intent.DEFINITION if plan.breakdown is not None:
+            return _clarify(ClarifyReason.BREAKDOWN_NOT_ALLOWED)
+        case Intent.DEFINITION if plan.topic is None:
+            return _clarify(ClarifyReason.NO_TOPIC)
+        case Intent.DEFINITION:
+            return {"stages": _ok("plan", plan.intent)}
+        case Intent.FUNNEL if plan.breakdown is not None:
+            return _clarify(ClarifyReason.BREAKDOWN_NOT_ALLOWED)
+    if plan.focus is None:
+        return _clarify(ClarifyReason.NO_PERIOD)
+    try:
+        windows = ComparisonWindows.for_focus(plan.focus)
+    except WindowError as error:
+        answer = f"{error} {EXAMPLE_HINT}"
+        return _stop("plan", Status.NEEDS_CLARIFICATION, answer)
+    return {"windows": windows, "stages": _ok("plan", plan.intent)}
+
+
+def _loop_limit(remaining: tuple[Breakdown, ...], decisions: int, budget: QueryBudget) -> str:
+    """Why the drill-down loop must stop now, or an empty string to continue."""
+    if not remaining:
+        return "both dimensions run"
+    if decisions >= MAX_DECISION_CALLS:
+        return "decision limit reached"
+    if budget.jobs_used >= budget.max_jobs:
+        return "query limit reached"
+    if budget.remaining_s() <= 0:
+        return "deadline reached"
+    return ""
+
+
+def _rejected(choice: Breakdown) -> ResponseWarning:
+    return ResponseWarning(
+        code=WarningCode.DRILL_DOWN_REJECTED,
+        message=f"The drill-down asked to repeat the {choice} breakdown, so the loop stopped.",
+    )
+
+
+@dataclass(frozen=True)
+class _Gathered:
+    """This request's evidence in run order: E1 is the overview, then breakdowns or funnel."""
+
+    overview: OverviewEvidence
+    breakdowns: list[BreakdownEvidence]
+    funnel: FunnelEvidence | None
+
+    def items(self) -> list[Evidence]:
+        return [self.overview, *self.breakdowns, *([self.funnel] if self.funnel else [])]
+
+
+def _gather(state: InvestigationState) -> _Gathered:
+    breakdowns = [
+        breakdown_evidence(result, f"E{number}")
+        for number, result in enumerate(state.get("breakdowns", []), start=2)
+    ]
+    funnel = None
+    if "funnel" in state:
+        funnel = funnel_evidence(state["funnel"], f"E{len(breakdowns) + 2}")
+    return _Gathered(overview_evidence(state["overview"], "E1"), breakdowns, funnel)
+
+
+def _after_plan(state: InvestigationState) -> str:
+    if "status" in state:
+        return END
+    return "define" if state["plan"].intent is Intent.DEFINITION else "overview"
+
+
+def _after_overview(state: InvestigationState) -> str:
+    plan = state["plan"]
+    if "status" in state:
+        return END
+    if plan.intent is Intent.FUNNEL:
+        return "funnel"
+    return "breakdown" if plan.breakdown is not None else "decide"
+
+
+def _after_decide(state: InvestigationState) -> str:
+    return "render" if state.get("loop_done") else "breakdown"
+
+
+def _after_breakdown(state: InvestigationState) -> str:
+    named = state["plan"].breakdown is not None
+    return "render" if named or state.get("loop_done") else "decide"
+
+
+def _after_funnel(state: InvestigationState) -> str:
+    return END if "status" in state else "render"

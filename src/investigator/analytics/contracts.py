@@ -192,4 +192,12 @@ class QueryBudget:
 
 
 class Warehouse(Protocol):
+    """The three typed analytics tools (spec §4). Each call uses one job from the budget."""
+
     def get_overview(self, windows: ComparisonWindows, budget: QueryBudget) -> OverviewResult: ...
+
+    def get_breakdown(
+        self, windows: ComparisonWindows, dimension: Breakdown, budget: QueryBudget
+    ) -> BreakdownResult: ...
+
+    def get_funnel(self, windows: ComparisonWindows, budget: QueryBudget) -> FunnelResult: ...
