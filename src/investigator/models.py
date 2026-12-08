@@ -40,6 +40,9 @@ class StructuredModel(Protocol):
 
 
 KEEP_ALIVE = "30m"
+# Loading a model from disk is not planning: it gets its own limit, inside the request
+# deadline, so the planning budget measures only the planning call and its repair.
+LOAD_TIMEOUT_S = 45.0
 
 
 class OllamaModel:
@@ -51,6 +54,24 @@ class OllamaModel:
         self.model = model
         self._client = httpx.Client(base_url=base_url)
         self._max_output_tokens = max_output_tokens
+
+    def prepare(self, timeout_s: float = LOAD_TIMEOUT_S) -> None:
+        """Load the model if Ollama has unloaded it, before the planning budget starts.
+
+        A cold 8B model can take longer to load than the whole planning budget, which made
+        the first question after startup or a long idle spell fail. Checking costs one
+        millisecond-scale request; loading uses Ollama's empty-chat load.
+        """
+        try:
+            running = self._client.get("/api/ps", timeout=2.0).json().get("models", [])
+            if any(self.model in (entry.get("name"), entry.get("model")) for entry in running):
+                return
+            body = {"model": self.model, "messages": [], "keep_alive": KEEP_ALIVE}
+            self._client.post("/api/chat", json=body, timeout=timeout_s).raise_for_status()
+        except (httpx.HTTPError, ValueError, AttributeError) as error:
+            raise ModelUnavailableError(
+                f"ollama {self.model}: could not load ({type(error).__name__})"
+            ) from error
 
     def generate(
         self, system: str, prompt: str, schema: dict[str, Any], timeout_s: float
@@ -66,8 +87,7 @@ class OllamaModel:
             # Planning is a short classification; hidden reasoning would only add latency.
             "think": False,
             "options": {"temperature": 0, "num_predict": self._max_output_tokens},
-            # Ollama unloads an idle model after 5 minutes; reloading 8B can take longer than
-            # the whole planning budget, so keep it resident between questions.
+            # Ollama unloads an idle model after 5 minutes by default; keep it resident.
             "keep_alive": KEEP_ALIVE,
         }
         try:
@@ -85,6 +105,13 @@ class OllamaModel:
             output_tokens=int(data.get("eval_count", 0)),
             model=self.model,
         )
+
+
+def prepare(model: StructuredModel) -> None:
+    """Load the model first when its adapter supports it (raises ModelUnavailableError)."""
+    load = getattr(model, "prepare", None)
+    if load is not None:
+        load()
 
 
 def build_model(spec: str, ollama_base_url: str) -> StructuredModel:

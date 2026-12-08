@@ -152,6 +152,34 @@ def test_an_unreachable_model_is_a_planner_outage() -> None:
         plan(ScriptedModel(ModelUnavailableError("down")))
 
 
+class ColdModel(ScriptedModel):
+    """A model that must load first; loading takes time outside the planning budget."""
+
+    def __init__(self, *replies, clock: list[float], load_error: Exception | None = None):
+        super().__init__(*replies)
+        self.clock, self.load_error, self.loaded = clock, load_error, False
+
+    def prepare(self) -> None:
+        if self.load_error:
+            raise self.load_error
+        self.clock[0] += 30.0  # far longer than the 10-second planning budget
+        self.loaded = True
+
+
+def test_loading_a_cold_model_does_not_spend_the_planning_budget() -> None:
+    now = [0.0]
+    model = ColdModel(draft(), clock=now)
+    planner = ModelPlanner(model, clock=lambda: now[0])
+    result, trace = planner.plan_with_trace(InvestigationRequest(question="Q?", focus=WEEK))
+    assert model.loaded and result.intent is Intent.COMPARE and trace.attempts == 1
+
+
+def test_a_model_that_cannot_load_is_a_planner_outage() -> None:
+    model = ColdModel(draft(), clock=[0.0], load_error=ModelUnavailableError("no load"))
+    with pytest.raises(PlannerUnavailableError, match="no load"):
+        plan(model)
+
+
 def test_planning_stops_when_its_time_budget_is_spent() -> None:
     times = iter([0.0, 0.0, 11.0, 11.0])
     model = ScriptedModel("nope", draft())

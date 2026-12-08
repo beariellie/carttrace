@@ -33,6 +33,7 @@ from investigator.models import (
     CallTrace,
     ModelUnavailableError,
     StructuredModel,
+    prepare,
     structured_call,
 )
 
@@ -145,6 +146,7 @@ class ModelPlanner:
 
     def plan_with_trace(self, request: InvestigationRequest) -> tuple[Plan, CallTrace]:
         try:
+            prepare(self._model)  # a cold model loads here, outside the planning budget
             draft, trace = structured_call(
                 self._model,
                 SYSTEM_PROMPT,

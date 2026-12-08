@@ -59,7 +59,7 @@ It needs `BQ_PROJECT_ID`, `KB_ADMIN_PASSWORD` and `KB_READER_PASSWORD` in `.env`
   - rolling dates ("last week") ask for a period;
   - dates drawn from a question with no numbers in it are discarded as invented.
 - The drill-down decider sees only verified aggregates. It falls back to the deterministic rules if the model is unreachable or replies twice with something unusable, and the response notes "(rule fallback)".
-- Ollama is asked to keep the model loaded for 30 minutes. Reloading the 8B model can take longer than the whole planning budget, and an unreachable planner returns `503 planner_unavailable`.
+- Ollama is asked to keep the model loaded for 30 minutes. Before planning, the adapter checks whether the model is loaded, which takes milliseconds. If it is not, the adapter loads it first, with a 45-second limit of its own inside the request deadline. Loading the 8B model takes longer than the whole 10-second planning budget, and before this check the first question after startup failed. An unreachable planner returns `503 planner_unavailable`.
 
 **Database**
 - The API connects as `kb_app`, a login that only has the `kb_reader` role and can only `SELECT`. The admin login is used only by `kb-init`.
@@ -86,7 +86,16 @@ Measured on 2026-12-08 on an ARM laptop, with Ollama and `qwen3:8b` local and Bi
 | Holiday funnel preset (overview and funnel) | 2 | 297.4 MiB | 11.7 s |
 | Definition, rolling-date clarification, refusal | 0 | 0 | 3.0–4.0 s |
 
-The planning call alone takes 4.0 s at p50 and 5.9 s at p95 (n=48, `eval/planners.py`). The spec's 60-second request deadline and 30-second p95 aim were not approached. The 20-request sequential probe was not run, because it would process about 5 GiB.
+The planning call alone takes 4.0 s at p50 and 5.9 s at p95 (n=48, `eval/planners.py`). Through the Compose live overlay, with the model deliberately unloaded first, a definition answered in 12.4 s, model load included. The next zero-job questions took 3.2–4.4 s. The spec's 60-second request deadline and 30-second p95 aim were not approached. The 20-request sequential probe was not run, because it would process about 5 GiB.
+
+## Compose live overlay check, 2026-12-08
+
+Docker Desktop 29.10.1 on an ARM laptop, with Ollama on the host:
+
+- All four services came up. `db`, `api` and `ui` report healthy, and `kb-init` exits 0 after migrating, creating `kb_app` and embedding 15 chunks. A rebuild reused all 15 vectors.
+- `/readyz` reports `live`. The API runs as UID 10001, can read the mounted credentials file, and connects as `kb_app`. That login is refused when it tries to create a table. The database port is not published.
+- A BigQuery dry run from inside the API container succeeds (147 MiB estimated, nothing billed).
+- Definitions are answered through pgvector with no fallback warning. A rolling date asks for a period, and a request for identifiers is refused. Every request made 0 BigQuery jobs and every citation resolved.
 
 ## Operator checklist
 
@@ -99,4 +108,3 @@ The planning call alone takes 4.0 s at p50 and 5.9 s at p95 (n=48, `eval/planner
 ## Known gaps
 
 - No authentication, TLS or multi-user isolation. Keep it on loopback.
-- The Compose live overlay is configured and its YAML validates, but it has not yet been run end to end on Docker. Whether the non-root container can read the mounted credentials file depends on the host's file sharing; check `/readyz` and one live question after the first start.

@@ -8,7 +8,7 @@ An e-commerce investigation agent over Google's public, obfuscated GA4 BigQuery 
 > - BigQuery runs the reviewed templates under a byte cap;
 > - four live gold cases match independent reference queries.
 >
-> Fixture mode is unchanged and still needs no credentials. Still open: a first run of the Compose live overlay, which waits on Docker. Everything runs locally and free: no paid model APIs. Milestones are in [TECH_SPEC.md §11](TECH_SPEC.md#11-milestones-and-definition-of-done).
+> Fixture mode is unchanged and still needs no credentials. The Compose live overlay has been run end to end on Docker (see [docs/deployment.md](docs/deployment.md)). Everything runs locally and free: no paid model APIs. Milestones are in [TECH_SPEC.md §11](TECH_SPEC.md#11-milestones-and-definition-of-done).
 
 ## Quickstart (fixture mode, Docker)
 

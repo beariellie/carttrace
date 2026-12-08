@@ -53,6 +53,37 @@ def test_ollama_failures_are_model_outages(response: httpx.Response) -> None:
         ollama(lambda request: response).generate("s", "u", SCHEMA, timeout_s=5)
 
 
+def test_prepare_skips_a_loaded_model() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"models": [{"name": "qwen3:4b", "model": "qwen3:4b"}]})
+
+    ollama(handler).prepare()
+    assert calls == ["/api/ps"]
+
+
+def test_prepare_loads_a_cold_model_with_its_own_limit() -> None:
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, request.extensions["timeout"]["read"], request.content))
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        return httpx.Response(200, json={"done": True})
+
+    ollama(handler).prepare(timeout_s=45)
+    assert [path for path, _, _ in seen] == ["/api/ps", "/api/chat"]
+    load = json.loads(seen[1][2])
+    assert seen[1][1] == 45 and load == {"model": "qwen3:4b", "messages": [], "keep_alive": "30m"}
+
+
+def test_a_failed_load_is_a_model_outage() -> None:
+    with pytest.raises(ModelUnavailableError, match="could not load"):
+        ollama(lambda request: httpx.Response(500, text="no")).prepare()
+
+
 def test_model_specs_choose_the_adapter() -> None:
     model = build_model("ollama:qwen3:8b", "http://ollama.test")
     assert isinstance(model, OllamaModel) and model.model == "qwen3:8b"
