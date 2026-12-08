@@ -3,9 +3,10 @@ from decimal import Decimal
 
 import pytest
 
-from investigator.catalog import GA4_SAMPLE, definition_sources
+from investigator.catalog import GA4_SAMPLE
+from investigator.config import DEFAULT_KB_DIR
 from investigator.contracts import Claim, Ref, RowField
-from investigator.domain import Breakdown, DefinitionTopic
+from investigator.domain import Breakdown
 from investigator.evidence import (
     CitationError,
     VerificationError,
@@ -22,6 +23,8 @@ from investigator.fixture import (
     SYNTHETIC_FUNNELS,
     SYNTHETIC_OVERVIEWS,
 )
+from investigator.render import chunk_sources
+from investigator.retrieval import load_corpus
 
 OVERVIEW = SYNTHETIC_OVERVIEWS[HOLIDAY_DROP]
 DEVICE = SYNTHETIC_BREAKDOWNS[(HOLIDAY_DROP, Breakdown.DEVICE)]
@@ -41,7 +44,7 @@ def claim(claim_id: str = "C1", **ref: object) -> Claim:
 
 
 def check(*claims: Claim) -> None:
-    sources = [GA4_SAMPLE, *definition_sources(DefinitionTopic.SESSIONS)]
+    sources = [GA4_SAMPLE, *chunk_sources(load_corpus(DEFAULT_KB_DIR)[:2])]
     verify_citations(list(claims), all_evidence(), sources)
 
 

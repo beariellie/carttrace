@@ -9,7 +9,7 @@ from decimal import Decimal
 
 from investigator.analytics.contracts import OverviewResult, OverviewTotals
 from investigator.analytics.metrics import Amount, relative_change_pct
-from investigator.catalog import DEFINITIONS, METRIC_LABELS, STAGE_LABELS
+from investigator.catalog import METRIC_LABELS, STAGE_LABELS
 from investigator.contracts import (
     BreakdownEvidence,
     BreakdownRow,
@@ -21,6 +21,7 @@ from investigator.contracts import (
     Ref,
     ResponseWarning,
     RowField,
+    Source,
     Unit,
     WarningCode,
 )
@@ -32,6 +33,7 @@ from investigator.domain import (
     MetricId,
 )
 from investigator.evidence import step_rate_pct
+from investigator.retrieval import TOP_K, TOPIC_TAGS, Chunk, ChunkKind
 
 # Spec §3: a step-rate comparison needs at least 20 sessions at the previous stage in both
 # periods before it can be called the largest decline.
@@ -203,10 +205,53 @@ def comparable_steps(evidence: FunnelEvidence) -> list[int]:
     ]
 
 
-def definition_claims(topic: DefinitionTopic) -> list[Draft]:
-    definition = DEFINITIONS[topic]
-    refs = (Ref(source_id="D1"), Ref(source_id="D2"))
-    return [Draft(f"{definition.title}: {definition.text}", refs)]
+def chunk_sources(chunks: tuple[Chunk, ...]) -> list[Source]:
+    """Curated chunks as response sources D1, D2, … in retrieval order."""
+    return [
+        Source(
+            id=f"D{number}",
+            kind="document",
+            title=_chunk_title(chunk),
+            url=chunk.source_url,
+            chunk_id=chunk.chunk_id,
+            reviewed=chunk.reviewed,
+        )
+        for number, chunk in enumerate(chunks, start=1)
+    ]
+
+
+def _chunk_title(chunk: Chunk) -> str:
+    if chunk.kind is ChunkKind.PROJECT_DEFINITION:
+        return f"Project definition: {chunk.title}"
+    return f"Google reference: {chunk.title}"
+
+
+def definition_chunks(
+    topic: DefinitionTopic, card: Chunk, chunks: tuple[Chunk, ...]
+) -> tuple[Chunk, ...]:
+    """The canonical card first, then the retrieved Google references on the same topic."""
+    supporting = tuple(
+        chunk
+        for chunk in chunks
+        if chunk.kind is ChunkKind.GOOGLE_REFERENCE and TOPIC_TAGS[topic] in chunk.tags
+    )
+    return (card, *supporting)[:TOP_K]
+
+
+def definition_claims(card: Chunk, sources: list[Source]) -> list[Draft]:
+    """The canonical card's text, citing every chosen definition source."""
+    refs = tuple(Ref(source_id=source.id) for source in sources)
+    return [Draft(f"{card.title}: {card.body}", refs)]
+
+
+def retrieval_degraded() -> ResponseWarning:
+    return ResponseWarning(
+        code=WarningCode.RETRIEVAL_DEGRADED,
+        message=(
+            "The methodology search was unavailable, so documents come from the bundled "
+            "keyword search."
+        ),
+    )
 
 
 def _change_sentence(label: str, focus: Amount | None, baseline: Amount | None, unit: Unit) -> str:

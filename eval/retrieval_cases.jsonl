@@ -1,0 +1,10 @@
+{"id": "retrieval-visits", "question": "How are individual visits identified in the export?", "expected_any": ["project-sessions", "google-session-id"]}
+{"id": "retrieval-order-value", "question": "Which field holds the order value in US dollars?", "expected_any": ["project-purchase-revenue", "google-ecommerce-fields"]}
+{"id": "retrieval-duplicate-orders", "question": "Are repeated transaction rows counted twice as purchases?", "expected_any": ["project-purchase-events"]}
+{"id": "retrieval-shopping-path", "question": "What steps make up the path from landing on the site to buying?", "expected_any": ["project-funnel"]}
+{"id": "retrieval-arrival-channel", "question": "Is the channel a buyer came from recorded for their first visit or this visit?", "expected_any": ["project-first-user-medium", "google-traffic-source"]}
+{"id": "retrieval-phone-computer", "question": "How is traffic split between phones and computers?", "expected_any": ["project-device"]}
+{"id": "retrieval-time-zone", "question": "Which time zone are the daily tables in?", "expected_any": ["google-export-dates", "project-dates-and-periods"]}
+{"id": "retrieval-skipped-cart", "question": "What happens when a buyer goes straight to checkout without adding to cart?", "expected_any": ["project-funnel-skipping", "project-funnel"]}
+{"id": "retrieval-sample-months", "question": "Which months does the public demo store data cover?", "expected_any": ["google-sample-dataset", "project-dates-and-periods"]}
+{"id": "retrieval-per-product", "question": "Can I see revenue per product instead of per order?", "expected_any": ["project-item-grain", "google-ecommerce-fields"]}

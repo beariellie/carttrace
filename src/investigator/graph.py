@@ -3,11 +3,12 @@
 The graph only routes. Planning, analytics, evidence and rendering live in their own modules
 and are reached through ports, so fixture and live adapters share this exact code path.
 
-Routes: clarify and unsupported stop after planning; definition answers from the catalog
-with no warehouse job; funnel runs the overview and the funnel; compare runs the overview,
-then the named breakdown or a bounded drill-down loop. The loop asks a decider for the next
-dimension and stops when it says done, both dimensions have run, or the request reaches
-its decision, job or time limit. Every route ends at END.
+Routes: clarify and unsupported stop after planning. Every other route first retrieves
+curated methodology. Definition then answers from the canonical card with no warehouse job.
+Funnel runs the overview and the funnel. Compare runs the overview, then the named breakdown
+or a bounded drill-down loop. The loop asks a decider for the next dimension and stops when
+it says done, both dimensions have run, or the request reaches its decision, job or time
+limit. Every route ends at END.
 """
 
 import operator
@@ -37,7 +38,6 @@ from investigator.catalog import (
     GA4_SAMPLE,
     LIMIT_MESSAGES,
     SUGGESTION,
-    definition_sources,
 )
 from investigator.contracts import (
     BreakdownEvidence,
@@ -59,6 +59,7 @@ from investigator.domain import (
     Breakdown,
     ClarifyReason,
     ComparisonWindows,
+    DefinitionTopic,
     DrillDownChoice,
     DrillDownDecision,
     Intent,
@@ -83,13 +84,17 @@ from investigator.render import (
     breakdown_claims,
     breakdown_unavailable,
     breakdown_warnings,
+    chunk_sources,
+    definition_chunks,
     definition_claims,
     funnel_claims,
     funnel_warnings,
     number_claims,
     overview_claims,
     overview_warnings,
+    retrieval_degraded,
 )
+from investigator.retrieval import Chunk, RetrievalQuery, Retrieved, Retriever
 
 RECURSION_LIMIT = 12
 # Spec §8: external operations must finish by second 57 of the 60-second request deadline.
@@ -114,6 +119,7 @@ class InvestigationState(TypedDict, total=False):
     request: InvestigationRequest
     budget: QueryBudget
     plan: Plan
+    retrieved: Retrieved
     windows: ComparisonWindows
     overview: OverviewResult
     breakdowns: Annotated[list[BreakdownResult], operator.add]
@@ -170,12 +176,16 @@ class Investigator:
         planner: Planner,
         warehouse: Warehouse,
         decider: DrillDownDecider,
+        retriever: Retriever,
+        cards: dict[DefinitionTopic, Chunk],
         mode: Mode,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._planner = planner
         self._warehouse = warehouse
         self._decider = decider
+        self._retriever = retriever
+        self._cards = cards
         self.mode = mode
         self._clock = clock
         self._graph = self._build()
@@ -194,6 +204,7 @@ class Investigator:
         builder = StateGraph(InvestigationState)
         for name, node in [
             ("plan", self._plan),
+            ("retrieve", self._retrieve),
             ("define", self._define),
             ("overview", self._overview),
             ("decide", self._decide),
@@ -203,7 +214,8 @@ class Investigator:
         ]:
             builder.add_node(name, node)
         builder.add_edge(START, "plan")
-        builder.add_conditional_edges("plan", _after_plan, ["define", "overview", END])
+        builder.add_conditional_edges("plan", _after_plan, ["retrieve", END])
+        builder.add_conditional_edges("retrieve", _after_retrieve, ["define", "overview"])
         builder.add_edge("define", END)
         builder.add_conditional_edges(
             "overview", _after_overview, ["funnel", "breakdown", "decide", END]
@@ -218,14 +230,25 @@ class Investigator:
         plan = self._planner.plan(state["request"])
         return {"plan": plan, **_validate(plan)}
 
+    def _retrieve(self, state: InvestigationState) -> InvestigationState:
+        query = RetrievalQuery(state["request"].question, _retrieval_topics(state["plan"]))
+        retrieved = self._retriever.search(query)
+        detail = f"{len(retrieved.chunks)} documents" + (
+            " (fallback)" if retrieved.degraded else ""
+        )
+        warnings = [retrieval_degraded()] if retrieved.degraded else []
+        return {"retrieved": retrieved, "warnings": warnings, "stages": _ok("retrieve", detail)}
+
     def _define(self, state: InvestigationState) -> InvestigationState:
         topic = state["plan"].topic
         assert topic is not None  # _validate guarantees it
-        sources = list(definition_sources(topic))
-        claims = number_claims(definition_claims(topic))
+        card = self._cards[topic]
+        retrieved = state["retrieved"]
+        sources = chunk_sources(definition_chunks(topic, card, retrieved.chunks))
+        claims = number_claims(definition_claims(card, sources))
         verify_citations(claims, [], sources)
         return {
-            "status": Status.COMPLETE,
+            "status": Status.PARTIAL if retrieved.degraded else Status.COMPLETE,
             "answer": answer_text(None, claims),
             "claims": claims,
             "sources": sources,
@@ -315,8 +338,10 @@ class Investigator:
                 warnings += breakdown_warnings(item)
             failed = len(state.get("attempted", [])) > len(state.get("breakdowns", []))
             status = Status.COMPLETE if revenue_complete and not failed else Status.PARTIAL
+        if state["retrieved"].degraded:
+            status = Status.PARTIAL
         claims = number_claims(drafts)
-        sources = [GA4_SAMPLE]
+        sources = [GA4_SAMPLE, *chunk_sources(state["retrieved"].chunks)]
         evidence = gathered.items()
         verify_citations(claims, evidence, sources)
         return {
@@ -424,9 +449,24 @@ def _gather(state: InvestigationState) -> _Gathered:
     return _Gathered(overview_evidence(state["overview"], "E1"), breakdowns, funnel)
 
 
+def _retrieval_topics(plan: Plan) -> tuple[DefinitionTopic, ...]:
+    """Topics from the validated plan: the definition asked for, or the metrics in play."""
+    if plan.intent is Intent.DEFINITION:
+        assert plan.topic is not None
+        return (plan.topic,)
+    if plan.intent is Intent.FUNNEL:
+        return (DefinitionTopic.FUNNEL, DefinitionTopic.SESSIONS)
+    metrics = (DefinitionTopic.PURCHASE_REVENUE, DefinitionTopic.PURCHASE_EVENTS)
+    if plan.breakdown is None:
+        return (*metrics, DefinitionTopic.SESSIONS)
+    return (*metrics, DefinitionTopic(plan.breakdown.value))
+
+
 def _after_plan(state: InvestigationState) -> str:
-    if "status" in state:
-        return END
+    return END if "status" in state else "retrieve"
+
+
+def _after_retrieve(state: InvestigationState) -> str:
     return "define" if state["plan"].intent is Intent.DEFINITION else "overview"
 
 

@@ -1,0 +1,13 @@
+# Allow-list: the image gets only what it needs, never secrets, local notes or results.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!TECH_SPEC.md
+!src
+!kb
+!docs
+!migrations
+!scripts
+!ui
+**/__pycache__

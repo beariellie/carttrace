@@ -199,10 +199,14 @@ Evidence = Annotated[
 
 
 class Source(StrictModel):
+    """A dataset, or a curated document chunk (with its ID and review date)."""
+
     id: str
     kind: Literal["dataset", "document"]
     title: str
     url: str
+    chunk_id: str | None = None
+    reviewed: date | None = None
 
 
 class WarningCode(StrEnum):
@@ -214,6 +218,7 @@ class WarningCode(StrEnum):
     FUNNEL_RULES = "funnel_rules"
     PURCHASE_SESSIONS_SKIPPING_STAGE = "purchase_sessions_skipping_stage"
     LOW_VOLUME_FUNNEL = "low_volume_funnel"
+    RETRIEVAL_DEGRADED = "retrieval_degraded"
     ATTRIBUTION_SCOPE = "attribution_scope"
 
 

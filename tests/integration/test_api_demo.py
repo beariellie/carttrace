@@ -15,10 +15,14 @@ from investigator.analytics.contracts import (
 )
 from investigator.api import RequestGate, create_app
 from investigator.catalog import EXAMPLES
+from investigator.config import DEFAULT_KB_DIR
 from investigator.domain import ComparisonWindows, Mode
 from investigator.drilldown import RuleDrillDown
 from investigator.fixture import FixturePlanner, FixtureWarehouse
 from investigator.graph import Investigator
+from investigator.retrieval import KeywordRetriever, canonical_cards, load_corpus
+
+CHUNKS = load_corpus(DEFAULT_KB_DIR)
 
 HOLIDAY = {"start": "2020-12-21", "end": "2020-12-27"}
 
@@ -215,7 +219,12 @@ def test_primary_warehouse_failures_map_to_redacted_errors(
     error: Exception, status_code: int, code: str
 ) -> None:
     investigator = Investigator(
-        FixturePlanner(), FailingWarehouse(error), RuleDrillDown(), Mode.FIXTURE
+        FixturePlanner(),
+        FailingWarehouse(error),
+        RuleDrillDown(),
+        KeywordRetriever(CHUNKS),
+        canonical_cards(CHUNKS),
+        Mode.FIXTURE,
     )
     client = TestClient(create_app(investigator))
     response = client.post("/v1/investigations", json={"question": "x", "focus": HOLIDAY})

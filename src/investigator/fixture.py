@@ -113,7 +113,7 @@ def _buckets(values: dict[str, tuple[int, str]], dimension: Breakdown) -> tuple[
     """The full bucket domain; buckets not listed have no purchases."""
     buckets = []
     for label in BUCKETS[dimension]:
-        events, revenue = values.get(label, (0, "0"))
+        events, revenue = values.get(label, (0, "0.00"))
         buckets.append(BucketTotals(label, events, Decimal(revenue), missing_revenue_rows=0))
     return tuple(buckets)
 

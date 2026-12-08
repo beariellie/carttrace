@@ -7,17 +7,24 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.115",
     "google-cloud-bigquery>=3.47.1",
+    "httpx>=0.27",
     "langgraph>=0.4",
+    "psycopg[binary]>=3.2",
     "pydantic>=2.9",
     "uvicorn>=0.32",
 ]
 
 [dependency-groups]
 dev = [
-    "httpx>=0.27",
     "pytest>=8.3",
     "ruff>=0.8",
 ]
+ui = [
+    "streamlit>=1.40",
+]
+
+[tool.uv]
+default-groups = ["dev", "ui"]
 
 [build-system]
 requires = ["hatchling"]
@@ -35,7 +42,8 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["tests"]
+pythonpath = ["tests", "."]
 markers = [
     "live: needs real BigQuery or model credentials; opt-in only, never run in public CI",
+    "db: needs a disposable Postgres with pgvector at KB_TEST_DATABASE_URL",
 ]

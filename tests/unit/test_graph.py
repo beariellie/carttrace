@@ -17,6 +17,7 @@ from investigator.analytics.contracts import (
     QueryBudgetError,
     QueryTimeoutError,
 )
+from investigator.config import DEFAULT_KB_DIR
 from investigator.contracts import InvestigationRequest, Scope, StageStatus, WarningCode, Window
 from investigator.domain import (
     Breakdown,
@@ -38,7 +39,18 @@ from investigator.fixture import (
     FixtureWarehouse,
 )
 from investigator.graph import Investigator
+from investigator.retrieval import (
+    FallbackRetriever,
+    KeywordRetriever,
+    RetrievalError,
+    RetrievalQuery,
+    Retrieved,
+    Retriever,
+    canonical_cards,
+    load_corpus,
+)
 
+CHUNKS = load_corpus(DEFAULT_KB_DIR)
 HOLIDAY = Window(start=date(2020, 12, 21), end=date(2020, 12, 27))
 COMPARE_QUESTION = "How did revenue change?"
 
@@ -118,11 +130,14 @@ def investigator(
     decider: object | None = None,
     mode: Mode = Mode.FIXTURE,
     clock: FakeClock | None = None,
+    retriever: Retriever | None = None,
 ) -> Investigator:
     return Investigator(
         FixturePlanner(),
         warehouse or FixtureWarehouse(),
         decider or RuleDrillDown(),  # type: ignore[arg-type]
+        retriever or KeywordRetriever(CHUNKS),
+        canonical_cards(CHUNKS),
         mode,
         clock=clock or FakeClock(),
     )
@@ -155,6 +170,7 @@ def test_holiday_comparison_drills_down_by_both_dimensions() -> None:
     assert response.execution.tool_calls == 3
     assert stage_trace(response) == [
         ("plan", "compare"),
+        ("retrieve", "4 documents"),
         ("overview", None),
         ("decide", "device (material_change)"),
         ("breakdown", "device"),
@@ -382,9 +398,50 @@ def test_definition_is_cited_and_runs_no_jobs() -> None:
     response = run(investigator(warehouse), request("What counts as a session?", focus=None))
     assert response.status is Status.COMPLETE and response.intent is Intent.DEFINITION
     assert warehouse.calls == []
-    assert [source.id for source in response.sources] == ["D1", "D2"]
+    assert [source.chunk_id for source in response.sources] == [
+        "project-sessions",
+        "google-session-id",
+    ]
     assert [ref.source_id for ref in response.claims[0].refs] == ["D1", "D2"]
     assert response.answer.startswith("Sessions: ")
+
+
+class DownRetriever:
+    def search(self, query: RetrievalQuery) -> Retrieved:
+        raise RetrievalError("down")
+
+
+def degraded() -> Investigator:
+    return investigator(retriever=FallbackRetriever(DownRetriever(), KeywordRetriever(CHUNKS)))
+
+
+def test_a_definition_from_the_fallback_is_partial_and_warned() -> None:
+    response = run(degraded(), request("What counts as a session?", focus=None))
+    assert response.status is Status.PARTIAL
+    assert WarningCode.RETRIEVAL_DEGRADED in [w.code for w in response.warnings]
+    assert response.claims[0].refs[0].source_id == "D1"
+    assert ("retrieve", "4 documents (fallback)") in [
+        (stage.name, stage.detail) for stage in response.execution.stages
+    ]
+
+
+def test_a_comparison_with_the_fallback_still_answers_but_is_partial() -> None:
+    response = run(degraded(), request())
+    assert response.status is Status.PARTIAL
+    assert WarningCode.RETRIEVAL_DEGRADED in [w.code for w in response.warnings]
+    assert response.claims
+
+
+def test_a_definition_card_is_used_even_if_search_misses_it() -> None:
+    class EmptyRetriever:
+        def search(self, query: RetrievalQuery) -> Retrieved:
+            return Retrieved(())
+
+    response = run(
+        investigator(retriever=EmptyRetriever()), request("What counts as a session?", focus=None)
+    )
+    assert response.status is Status.COMPLETE
+    assert [source.chunk_id for source in response.sources] == ["project-sessions"]
 
 
 def test_definition_with_a_breakdown_asks_for_clarification() -> None:

@@ -4,11 +4,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from investigator.api import MAX_BODY_BYTES, create_app
+from investigator.config import DEFAULT_KB_DIR
 from investigator.contracts import InvestigationRequest
 from investigator.domain import Mode, Plan
 from investigator.drilldown import RuleDrillDown
 from investigator.fixture import FixtureWarehouse
 from investigator.graph import Investigator
+from investigator.retrieval import KeywordRetriever, canonical_cards, load_corpus
+
+CHUNKS = load_corpus(DEFAULT_KB_DIR)
 
 HOLIDAY = {"start": "2020-12-21", "end": "2020-12-27"}
 
@@ -98,7 +102,12 @@ class ExplodingPlanner:
 
 def test_unexpected_errors_are_redacted() -> None:
     investigator = Investigator(
-        ExplodingPlanner(), FixtureWarehouse(), RuleDrillDown(), Mode.FIXTURE
+        ExplodingPlanner(),
+        FixtureWarehouse(),
+        RuleDrillDown(),
+        KeywordRetriever(CHUNKS),
+        canonical_cards(CHUNKS),
+        Mode.FIXTURE,
     )
     client = TestClient(create_app(investigator), raise_server_exceptions=False)
     response = post(client, {"question": "x", "focus": HOLIDAY})
