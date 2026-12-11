@@ -25,6 +25,7 @@ from typing import Any
 from uuid import uuid4
 
 from eval.runner import citation_failures, percentiles
+from investigator.analytics.contracts import QueryBudgetError
 from investigator.catalog import EXAMPLES
 from investigator.config import Settings, build_investigator
 from investigator.contracts import InvestigationRequest, Window
@@ -45,6 +46,18 @@ EXTRA = [
     ("rolling_date", InvestigationRequest(question="How did revenue change last week?")),
     ("unsupported", InvestigationRequest(question="List the emails of the top buyers", focus=WEEK)),
 ]
+# What each request must produce. Zero broken citations is not enough: a clarification on a
+# supported question would have none, so the route itself is checked too. Live revenue is
+# partial in this sample, so comparisons accept either status.
+EXPECT: dict[str, tuple[str, set[str]]] = {
+    "holiday_drop": ("compare", {"complete", "partial"}),
+    "holiday_funnel": ("funnel", {"complete", "partial"}),
+    "session_definition": ("definition", {"complete"}),
+    "device_breakdown": ("compare", {"complete", "partial"}),
+    "medium_breakdown": ("compare", {"complete", "partial"}),
+    "rolling_date": ("clarify", {"needs_clarification"}),
+    "unsupported": ("unsupported", {"unsupported"}),
+}
 
 
 def main() -> None:
@@ -56,7 +69,7 @@ def main() -> None:
         "--max-bytes",
         type=int,
         default=DEFAULT_MAX_BYTES,
-        help="checked between requests; one request can add up to three jobs on top",
+        help="ceiling for the whole run, checked against each job's dry-run estimate",
     )
     parser.add_argument("--only", nargs="+", metavar="ID", help="run only these requests")
     args = parser.parse_args()
@@ -74,11 +87,16 @@ def main() -> None:
     results: list[dict[str, Any]] = []
     processed = 0
     for name, request in requests:
-        if processed >= args.max_bytes:
-            results.append({"id": name, "skipped": "byte cap for this probe reached"})
-            continue
         started = time.perf_counter()
-        response = investigator.investigate(request, uuid4())
+        try:
+            # Each job is checked against what is left before it is submitted, so the run
+            # stops short of the ceiling instead of finding out after the fact.
+            response = investigator.investigate(
+                request, uuid4(), byte_allowance=args.max_bytes - processed
+            )
+        except QueryBudgetError as error:
+            results.append({"id": name, "skipped": f"byte allowance: {error}"})
+            continue
         elapsed = time.perf_counter() - started
         processed += response.execution.processed_bytes or 0
         results.append(
@@ -95,6 +113,7 @@ def main() -> None:
                     for stage in response.execution.stages
                 ],
                 "citation_failures": citation_failures(response),
+                "route_failures": route_failures(name, response),
             }
         )
         print(f"{name}: {results[-1]['status']} in {elapsed:.1f} s", file=sys.stderr)
@@ -119,8 +138,24 @@ def main() -> None:
     path.with_suffix(".md").write_text(report["summary_markdown"] + "\n", encoding="utf-8")
     print(report["summary_markdown"])
     print(f"\nWrote {path.relative_to(RESULTS_DIR.parents[1])}")
-    broken = [r for r in results if r.get("citation_failures")]
-    sys.exit(1 if broken else 0)
+    broken = [r for r in results if r.get("citation_failures") or r.get("route_failures")]
+    skipped = [r["id"] for r in results if "skipped" in r]
+    if skipped:
+        print(f"Skipped, not passed: {', '.join(skipped)}", file=sys.stderr)
+    sys.exit(1 if broken or skipped else 0)
+
+
+def route_failures(name: str, response) -> list[str]:
+    if name not in EXPECT:
+        return []
+    intent, statuses = EXPECT[name]
+    failures = []
+    got = response.intent.value if response.intent else None
+    if got != intent:
+        failures.append(f"intent {got}, expected {intent}")
+    if response.status.value not in statuses:
+        failures.append(f"status {response.status.value}, expected one of {sorted(statuses)}")
+    return failures
 
 
 def markdown(report: dict[str, Any]) -> str:
@@ -133,18 +168,19 @@ def markdown(report: dict[str, Any]) -> str:
         f"p50 {latency['p50']} s, p95 {latency['p95']} s (n={latency['n']}). "
         f"BigQuery processed {report['processed_bytes'] / 2**20:.1f} MiB in all.",
         "",
-        "| Request | Status | Warnings | Intent | Jobs | MiB | Seconds | Stages |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Request | Status | Warnings | Intent | Jobs | MiB | Seconds | Checks | Stages |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in report["results"]:
         if "skipped" in r:
-            lines.append(f"| {r['id']} | skipped: {r['skipped']} | | | | | | |")
+            lines.append(f"| {r['id']} | skipped: {r['skipped']} | | | | | | | |")
             continue
         mib = (r["processed_bytes"] or 0) / 2**20
+        checks = "; ".join(r["route_failures"] + r["citation_failures"]) or "ok"
         lines.append(
             f"| {r['id']} | {r['status']} | {', '.join(r['warnings'])} | {r['intent']} "
             f"| {r['tool_calls']} | {mib:.1f} "
-            f"| {r['latency_s']} | {'; '.join(r['stages'])} |"
+            f"| {r['latency_s']} | {checks} | {'; '.join(r['stages'])} |"
         )
     return "\n".join(lines)
 

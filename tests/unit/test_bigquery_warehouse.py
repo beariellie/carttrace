@@ -280,3 +280,37 @@ def test_funnel_returns_typed_stage_counts(budget: QueryBudget) -> None:
     result = warehouse(FakeClient(rows=rows)).get_funnel(HOLIDAY_DROP, budget)
     assert result.baseline.stages == (5, 4, 1, 1, 1)
     assert result.template_version == "funnel@1"
+
+
+def test_a_refused_estimate_uses_a_slot_but_submits_nothing_and_is_logged(
+    budget: QueryBudget, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = FakeClient(estimate=MAX_BYTES_PER_JOB + 1)
+    with caplog.at_level("WARNING"), pytest.raises(QueryBudgetError):
+        warehouse(client).get_overview(HOLIDAY_DROP, budget)
+    assert budget.jobs_used == 1 and client.submissions == []
+    assert "refused before submission" in caplog.text
+
+
+def test_a_byte_allowance_refuses_the_job_that_would_pass_it(budget: QueryBudget) -> None:
+    client = FakeClient(estimate=1_000)
+    budget.byte_allowance = 1_500
+    adapter = warehouse(client)
+    adapter.get_overview(HOLIDAY_DROP, budget)
+    with pytest.raises(QueryBudgetError, match="allowance"):
+        adapter.get_overview(HOLIDAY_DROP, budget)  # 1,000 + 1,000 > 1,500
+    assert len(client.submissions) == 1 and budget.processed_bytes == 1_000
+
+
+def test_a_job_that_did_not_finish_is_logged_by_id_for_follow_up(
+    budget: QueryBudget, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = FakeClient()
+    client.result_error = FutureTimeout()
+    with caplog.at_level("WARNING"), pytest.raises(QueryTimeoutError):
+        warehouse(client).get_overview(HOLIDAY_DROP, budget)
+    job_id = client.submissions[0][2]["job_id"]
+    assert any(
+        getattr(record, "job_id", None) == job_id and "final cost unknown" in record.message
+        for record in caplog.records
+    )

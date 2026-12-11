@@ -33,7 +33,7 @@ Rows with a real amount average $63–72. `purchase_revenue_in_usd` is **never N
 | 2020-12 | 2,434 | 94 | 3.9% |
 | 2021-01 | 1,204 | 300 | **24.9%** |
 
-**Change:** an amount counts as **missing** when it is NULL, cannot be cast, *or* when `purchase_revenue_in_usd = 0 AND ecommerce.purchase_revenue IS NULL`. The spec's partial-coverage rules (recorded subtotal, missing count, `partial` status) then apply as written. Without this rule, January revenue looks about 25% lower than it is. That drop would be a data artifact presented as a business finding.
+**Change:** an amount counts as **missing** when it is NULL, cannot be cast, *or* when `purchase_revenue_in_usd = 0 AND ecommerce.purchase_revenue IS NULL`. The spec's partial-coverage rules (recorded subtotal, missing count, `partial` status) then apply as written. Without this rule, 300 of January's 1,204 purchase events (24.9%) would count as $0 sales. January's recorded revenue is $57,350; what those 300 purchases were worth is unknown, so no dollar shortfall can be stated. Reading them as real $0 sales would present a tracking gap as a business finding.
 
 ### F2. Transaction IDs repeat, mostly in November
 
@@ -42,9 +42,9 @@ Rows with a real amount average $63–72. `purchase_revenue_in_usd` is **never N
 - In 94% of these, every row repeats the same amount, which looks like a double-logged purchase.
 - 2020-11 also has 456 rows with a placeholder ID but a real amount. December and January have none.
 
-**Decision D1 (adopted, see below):** the spec counts purchases and revenue at **event grain**, which matches GA4 reports. In November this overstates both by about 14%. See the decision list below.
+**Decision D1 (adopted, see below):** the spec counts purchases and revenue at **event grain**, which matches GA4 reports. In November 284 of 2,054 purchase rows (13.8%) repeat a valid transaction ID already counted, and 456 more carry a placeholder ID that cannot be checked; event grain counts every such row. The effect in dollars was not measured: it would need a stated deduplication rule and a separate calculation. See the decision list below.
 
-### F3. Most purchasing sessions skip `add_to_cart`
+### F3. 42% of purchasing sessions have no recorded `add_to_cart` before the purchase
 
 There are 4,848 sessions with a purchase. This is how many contain each earlier stage *before* the purchase:
 
@@ -55,7 +55,7 @@ There are 4,848 sessions with a purchase. This is how many contain each earlier 
 | `add_to_cart` | 2,817 | **58.1%** |
 | `begin_checkout` | 4,845 | 99.9% |
 
-Exact timestamp ties with the purchase are negligible (1 session). The cause is that `add_to_cart` is missing, not ties.
+So 2,031 of 4,848 purchasing sessions (41.9%) have no recorded `add_to_cart` before their first purchase; most (58.1%) do. Exact timestamp ties with the purchase are negligible (1 session), so the gap is a missing event, not a tie. The data cannot say whether the event was never logged or the shopper bought without the cart.
 
 As a result, the strict ordered funnel in spec §3 keeps only part of the purchasers:
 

@@ -214,6 +214,9 @@ class WarningCode(StrEnum):
     PARTIAL_REVENUE_COVERAGE = "partial_revenue_coverage"
     DUPLICATE_TRANSACTION_ROWS = "duplicate_transaction_rows"
     BREAKDOWN_UNAVAILABLE = "breakdown_unavailable"
+    FUNNEL_UNAVAILABLE = "funnel_unavailable"
+    BREAKDOWN_METRIC_UNAVAILABLE = "breakdown_metric_unavailable"
+    DEADLINE_REACHED = "deadline_reached"
     DRILL_DOWN_REJECTED = "drill_down_rejected"
     FUNNEL_RULES = "funnel_rules"
     PURCHASE_SESSIONS_SKIPPING_STAGE = "purchase_sessions_skipping_stage"
@@ -257,6 +260,9 @@ class InvestigationResponse(StrictModel):
     sources: list[Source]
     warnings: list[ResponseWarning]
     execution: Execution
+    # What a follow-up may reuse: this answer's focus, and a breakdown only if the question or
+    # form named one. Dimensions the drill-down loop chose itself are not carried forward.
+    scope: Scope | None = None
 
 
 class Example(StrictModel):
@@ -281,6 +287,8 @@ class DimensionInfo(StrictModel):
 class Catalog(StrictModel):
     mode: Mode
     coverage: Window
+    # Fixture mode has synthetic data for this one focus window only; null in live mode.
+    fixture_focus: Window | None = None
     max_focus_days: int
     metrics: list[MetricInfo]
     dimensions: list[DimensionInfo]

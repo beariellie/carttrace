@@ -168,7 +168,8 @@ def test_catalog_lists_coverage_metrics_dimensions_and_examples(client: TestClie
 
 
 def test_readiness_reports_the_mode(client: TestClient) -> None:
-    assert client.get("/readyz").json() == {"status": "ready", "mode": "fixture"}
+    ready = client.get("/readyz").json()
+    assert (ready["status"], ready["mode"]) == ("ready", "fixture")
 
 
 def test_starts_beyond_the_rate_limit_are_429() -> None:
@@ -227,7 +228,8 @@ def test_primary_warehouse_failures_map_to_redacted_errors(
         Mode.FIXTURE,
     )
     client = TestClient(create_app(investigator))
-    response = client.post("/v1/investigations", json={"question": "x", "focus": HOLIDAY})
+    body = {"question": "How did revenue change?", "focus": HOLIDAY}
+    response = client.post("/v1/investigations", json=body)
     assert response.status_code == status_code
     assert response.json()["error"]["code"] == code
     assert str(error) not in response.text

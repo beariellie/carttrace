@@ -8,6 +8,7 @@ passed as data inside delimiters, never as instructions.
 """
 
 import json
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from pydantic import BaseModel, ConfigDict
 
 from investigator.catalog import TOPIC_LABELS
 from investigator.contracts import InvestigationRequest
+from investigator.dates import grounded
 from investigator.domain import (
     COVERAGE,
     MAX_FOCUS_DAYS,
@@ -36,6 +38,7 @@ from investigator.models import (
     prepare,
     structured_call,
 )
+from investigator.request_context import OVERVIEW_RESERVE_S, cap
 
 PLANNING_BUDGET_S = 10.0  # planning and any repair together
 # The model may ask for these; conflicting dates and unreadable replies are server decisions.
@@ -52,6 +55,7 @@ ROLLING_DATE = re.compile(
     r"|(?:last|past) (?:\d+ |few |couple of )?(?:days?|weeks?|weekend|months?|quarters?|years?))\b",
     re.IGNORECASE,
 )
+logger = logging.getLogger(__name__)
 
 
 class PlannerUnavailableError(Exception):
@@ -146,18 +150,21 @@ class ModelPlanner:
 
     def plan_with_trace(self, request: InvestigationRequest) -> tuple[Plan, CallTrace]:
         try:
-            prepare(self._model)  # a cold model loads here, outside the planning budget
+            # A cold model loads here, outside the planning budget but inside the request's
+            # deadline: the load leaves time for planning and the overview query.
+            prepare(self._model, reserve_s=self._budget_s + OVERVIEW_RESERVE_S)
             draft, trace = structured_call(
                 self._model,
                 SYSTEM_PROMPT,
                 planning_prompt(request),
                 DRAFT_SCHEMA,
                 _parse_draft,
-                self._budget_s,
+                cap(self._budget_s, OVERVIEW_RESERVE_S),
                 self._clock,
             )
         except ModelUnavailableError as error:
             raise PlannerUnavailableError(str(error)) from error
+        logger.info("planner call", extra=trace.log_fields())
         if draft is None:
             return Plan(intent=Intent.CLARIFY, clarify=ClarifyReason.UNREADABLE), trace
         return resolve(draft, request), trace
@@ -194,9 +201,10 @@ def resolve(draft: PlanDraft, request: InvestigationRequest) -> Plan:
     if form is None and ROLLING_DATE.search(request.question):
         return Plan(intent=Intent.CLARIFY, clarify=ClarifyReason.ROLLING_DATE)
     intent = Intent.COMPARE if draft.intent is Intent.CLARIFY else draft.intent
-    # A date needs a number in the question ("2020-12-21", "21 December", "December 2020").
-    # Dates drawn from a question with no digits were invented by the model, so drop them.
-    asked = draft.focus() if any(char.isdigit() for char in request.question) else None
+    # Accept the model's period only if the question names it (see dates.py). A count such as
+    # "the 2 device categories" is not a date, and a half-named range asks for the period.
+    proposed = draft.focus()
+    asked = proposed if proposed and grounded(proposed, request.question) else None
     if form is not None and asked is not None and asked != form:
         return Plan(intent=Intent.CLARIFY, clarify=ClarifyReason.CONFLICTING_DATES)
     scope = request.previous_scope

@@ -11,10 +11,14 @@ from fastapi.testclient import TestClient
 
 from investigator.api import create_app
 from investigator.catalog import EXAMPLES
+from investigator.config import DEFAULT_KB_DIR, Settings, build_investigator
+from investigator.domain import Mode
 
 
 def main() -> None:
-    client = TestClient(create_app())
+    # Pinned to fixture mode: an operator's APP_MODE=live must not turn the demo into BigQuery jobs.
+    fixture = build_investigator(Settings(mode=Mode.FIXTURE, kb_dir=DEFAULT_KB_DIR))
+    client = TestClient(create_app(fixture))
     for example in EXAMPLES:
         body = example.model_dump(mode="json", exclude={"id"}, exclude_none=True)
         result = client.post("/v1/investigations", json=body).json()

@@ -15,6 +15,8 @@ from typing import Any, Protocol
 import httpx
 from pydantic import ValidationError
 
+from investigator.request_context import cap
+
 MAX_ATTEMPTS = 2  # one call plus one schema repair (spec §5 and §8)
 
 
@@ -103,15 +105,24 @@ class OllamaModel:
             text=text,
             input_tokens=int(data.get("prompt_eval_count", 0)),
             output_tokens=int(data.get("eval_count", 0)),
-            model=self.model,
+            # What Ollama says it served, which can differ from the configured tag.
+            model=str(data.get("model") or self.model),
         )
 
 
-def prepare(model: StructuredModel) -> None:
-    """Load the model first when its adapter supports it (raises ModelUnavailableError)."""
+def prepare(model: StructuredModel, reserve_s: float = 0.0) -> None:
+    """Load the model first when its adapter supports it (raises ModelUnavailableError).
+
+    The load may use at most the request's remaining time minus `reserve_s`, which the caller
+    keeps for the work after loading, so a slow load cannot run the request past its deadline.
+    """
     load = getattr(model, "prepare", None)
-    if load is not None:
-        load()
+    if load is None:
+        return
+    timeout_s = cap(LOAD_TIMEOUT_S, reserve_s)
+    if timeout_s <= 0:
+        raise ModelUnavailableError("no time left in the request to load the model")
+    load(timeout_s)
 
 
 def build_model(spec: str, ollama_base_url: str) -> StructuredModel:
@@ -136,6 +147,17 @@ class CallTrace:
     @property
     def repaired(self) -> bool:
         return self.attempts > 1
+
+    def log_fields(self) -> dict[str, object]:
+        """For a structured log line: cost and outcome only, never the prompt or reply."""
+        return {
+            "attempts": self.attempts,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "latency_s": round(self.latency_s, 3),
+            "served_by": self.served_by,
+            "errors": len(self.errors),
+        }
 
 
 def structured_call[T](
@@ -162,6 +184,10 @@ def structured_call[T](
                 trace.errors.append("planning budget used up")
                 break
             trace.attempts += 1
+            remaining = cap(remaining)  # never past the request's own deadline
+            if remaining <= 0:
+                trace.errors.append("request deadline reached")
+                break
             reply = model.generate(system, request, schema, remaining)
             trace.input_tokens += reply.input_tokens
             trace.output_tokens += reply.output_tokens

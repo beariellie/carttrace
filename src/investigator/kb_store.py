@@ -6,6 +6,8 @@ active set in one transaction, so a failed seed leaves the previous corpus reada
 """
 
 import hashlib
+import math
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +17,7 @@ from psycopg.rows import dict_row
 
 from investigator.domain import DefinitionTopic
 from investigator.embeddings import Embedder, check_vector
+from investigator.request_context import OVERVIEW_RESERVE_S, cap
 from investigator.retrieval import (
     TOP_K,
     TOPIC_TAGS,
@@ -31,7 +34,9 @@ MIGRATIONS_TABLE = "schema_migrations"
 
 SEARCH_SQL = """
 SELECT chunk_id, title, kind, topic, tags, url, reviewed, body,
-  (topic = ANY(%(topics)s::text[]) OR tags && %(topic_tags)s::text[]) AS on_topic
+  -- COALESCE: a NULL topic must rank as off-topic. In descending order PostgreSQL puts
+  -- NULL before TRUE, which would let an untagged card take an on-topic card's slot.
+  COALESCE(topic = ANY(%(topics)s::text[]) OR tags && %(topic_tags)s::text[], FALSE) AS on_topic
 FROM kb_chunks
 WHERE embedding_model = %(model)s
   AND (topic = ANY(%(topics)s::text[]) OR tags && %(topic_tags)s::text[]
@@ -150,7 +155,16 @@ class PgVectorRetriever:
         self._timeout_s = timeout_s
 
     def search(self, query: RetrievalQuery) -> Retrieved:
+        # The embedding call and the database share one allowance, inside the request's
+        # deadline and leaving time for the overview query. Without time, keyword search runs.
+        started = time.monotonic()
+        allowance = cap(self._timeout_s, OVERVIEW_RESERVE_S)
+        if allowance <= 0:
+            raise RetrievalError("no request time left for vector search")
         vector = self._embedder.embed_query(query.text)
+        left = allowance - (time.monotonic() - started)
+        if left <= 0.1:
+            raise RetrievalError("the embedding call used the vector search allowance")
         parameters = {
             "topics": [topic.value for topic in query.topics],
             "topic_tags": [TOPIC_TAGS[topic] for topic in query.topics],
@@ -162,8 +176,9 @@ class PgVectorRetriever:
         try:
             with psycopg.connect(
                 self._conninfo,
-                connect_timeout=max(1, round(self._timeout_s)),
-                options=f"-c statement_timeout={int(self._timeout_s * 1000)}",
+                connect_timeout=max(1, math.ceil(left)),
+                # Each statement gets what is left; the second only runs on an empty result.
+                options=f"-c statement_timeout={max(1, int(left * 1000))}",
                 row_factory=dict_row,
             ) as connection:
                 rows = connection.execute(SEARCH_SQL, parameters).fetchall()  # type: ignore[arg-type]

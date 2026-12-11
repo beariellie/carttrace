@@ -5,6 +5,7 @@ decider serves fixture mode and stands in when the model decider's call fails.
 """
 
 import json
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -27,10 +28,13 @@ from investigator.models import (
     StructuredModel,
     structured_call,
 )
+from investigator.request_context import BREAKDOWN_RESERVE_S, cap
 
 # An overall move smaller than this, in percent, is not worth a breakdown.
 MATERIAL_CHANGE_PCT = Decimal(10)
+logger = logging.getLogger(__name__)
 DECISION_BUDGET_S = 8.0  # one decision call and its repair
+MIN_DECISION_S = 1.0  # below this the rule decides at once instead of a doomed model call
 MAX_BUCKETS_SHOWN = 7  # every controlled bucket fits; keeps the prompt small
 
 DECIDER_PROMPT = """You choose the next step of a bounded drill-down for an analytics tool.
@@ -109,22 +113,27 @@ class ModelDrillDown:
                 raise ValueError(f"choice must be one of {allowed}")
             return DrillDownDecision(draft.choice, draft.reason)
 
+        # A decision may not eat the time the breakdown it chooses would need.
+        budget_s = cap(self._budget_s, BREAKDOWN_RESERVE_S)
         try:
+            if budget_s < MIN_DECISION_S:
+                raise ModelUnavailableError("too little request time left for a model decision")
             decision, trace = structured_call(
                 self._model,
                 DECIDER_PROMPT,
                 decision_prompt(context),
                 schema,
                 parse,
-                self._budget_s,
+                budget_s,
                 self._clock,
             )
         except ModelUnavailableError as error:
-            trace = CallTrace(attempts=1, errors=[str(error)])
+            trace = CallTrace(attempts=0 if budget_s < MIN_DECISION_S else 1, errors=[str(error)])
             decision = None
         if decision is None:
             rule = self._fallback.decide(context)
-            return DrillDownDecision(rule.choice, rule.reason, fallback=True), trace
+            decision = DrillDownDecision(rule.choice, rule.reason, fallback=True)
+        logger.info("decider call", extra=trace.log_fields() | {"fallback": decision.fallback})
         return decision, trace
 
 

@@ -3,7 +3,7 @@
 Two suites run separately, so the retrieval benchmark stays independent of the fixture
 planner's inputs:
 
-    uv run python -m eval.runner routes      # 24 route, metric and citation cases
+    uv run python -m eval.runner routes      # 24 spec + 2 question-grain route cases
     uv run python -m eval.runner retrieval   # 10 held-out definition paraphrases
     uv run python -m eval.runner planners --models ollama:qwen3:4b ollama:qwen3:8b
 
@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import statistics
 import sys
 import time
@@ -37,6 +38,7 @@ from investigator.contracts import InvestigationRequest, InvestigationResponse
 from investigator.domain import Mode
 from investigator.fixture import FIXTURE_VERSION
 from investigator.kb_store import corpus_version
+from investigator.render import MIN_STEP_DENOMINATOR
 from investigator.retrieval import (
     KeywordRetriever,
     RetrievalError,
@@ -48,6 +50,9 @@ from investigator.retrieval import (
 EVAL_DIR = Path(__file__).resolve().parent
 RESULTS_DIR = EVAL_DIR / "results"
 ROUTE_CASES = EVAL_DIR / "cases.jsonl"
+# Added after review: the answer must stay on the metric or segment the question names.
+# Kept apart from the 24 spec cases, which the planner comparison also uses as its tuning set.
+GRAIN_CASES = EVAL_DIR / "question_grain_cases.jsonl"
 RETRIEVAL_CASES = EVAL_DIR / "retrieval_cases.jsonl"
 WAREHOUSE_STAGES = ("overview", "breakdown", "funnel")
 RETRIEVAL_TARGET = Decimal("0.9")  # at least 9 of 10 paraphrases hit the top four
@@ -90,6 +95,11 @@ def main() -> None:
         help="retrieval suite only: exit non-zero below the 9/10 hit-rate target",
     )
     parser.add_argument(
+        "--min-hits",
+        type=int,
+        help="retrieval suite only: exit non-zero below this accepted baseline (a regression)",
+    )
+    parser.add_argument(
         "--models",
         nargs="+",
         default=["ollama:qwen3:4b"],
@@ -108,14 +118,17 @@ def main() -> None:
     print(report["summary_markdown"])
     print(f"\nWrote {path.relative_to(EVAL_DIR.parent)}")
     gated = args.suite == "routes" or args.require_target
-    sys.exit(1 if gated and not report["passed"] else 0)
+    regressed = args.min_hits is not None and report.get("hits", 0) < args.min_hits
+    if regressed:
+        print(f"Retrieval regressed below the accepted baseline of {args.min_hits} hits.")
+    sys.exit(1 if (gated and not report["passed"]) or regressed else 0)
 
 
 # Route suite ---------------------------------------------------------------------------
 
 
 def run_routes() -> dict[str, Any]:
-    cases = read_jsonl(ROUTE_CASES)
+    cases = read_jsonl(ROUTE_CASES) + read_jsonl(GRAIN_CASES)
     investigator = build_investigator(Settings(mode=Mode.FIXTURE, kb_dir=DEFAULT_KB_DIR))
     results = []
     for case in cases:
@@ -214,13 +227,30 @@ def key_of(row: Any) -> str:
     raise ValueError(f"unknown row type {type(row).__name__}")
 
 
+# Numbers a claim may show without a row citation: documented policy, not measurements.
+POLICY_CONSTANTS = {Decimal(MIN_STEP_DENOMINATOR)}
+NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
+DIRECTION = re.compile(r"\b(rose|fell|up|down)\b")
+SIGNED_FIELD = re.compile(r"(^|_)(delta|change_pp)$")
+
+
+def numbers_in(text: str) -> set[Decimal]:
+    return {Decimal(match.replace(",", "")) for match in NUMBER.findall(text)}
+
+
 def citation_failures(response: InvestigationResponse) -> list[str]:
-    """Every reference resolves, and every claim with a number cites a non-null row field."""
+    """Every reference resolves, and the claim shows what it cites, in the right direction.
+
+    A claim that cites a row field must display that value (sign dropped, as written) and,
+    for a change, use a direction word that matches its sign. So a claim that keeps a valid
+    reference but says "rose by 900,000" fails, as does one that substitutes another value.
+    """
     failures = []
     source_ids = {source.id for source in response.sources}
     evidence = {item.id: item for item in response.evidence}
     for claim in response.claims:
         row_refs = 0
+        shown = numbers_in(claim.text)
         for ref in claim.refs:
             if ref.source_id not in source_ids and ref.source_id not in evidence:
                 failures.append(f"{claim.claim_id}: unknown source {ref.source_id}")
@@ -229,17 +259,27 @@ def citation_failures(response: InvestigationResponse) -> list[str]:
                 continue
             table = evidence.get(ref.source_id)
             row = table and next((r for r in table.rows if key_of(r) == ref.row_key), None)
-            if row is None or ref.field is None or getattr(row, ref.field.value, None) is None:
+            if row is None:
                 failures.append(f"{claim.claim_id}: {ref.source_id}/{ref.row_key} does not resolve")
                 continue
             row_refs += 1
-        has_number = any(character.isdigit() for character in claim.text)
-        if (
-            has_number
-            and response.intent
-            and response.intent.value != "definition"
-            and not row_refs
-        ):
+            if ref.field is None:
+                continue  # a whole row, e.g. revenue whose amounts are all missing
+            value = getattr(row, ref.field.value, None)
+            if value is None:
+                failures.append(f"{claim.claim_id}: {ref.source_id}/{ref.row_key} does not resolve")
+                continue
+            if abs(Decimal(value)) not in shown:
+                failures.append(f"{claim.claim_id}: does not show its cited value {value}")
+            direction = DIRECTION.search(claim.text)
+            if SIGNED_FIELD.search(ref.field.value) and value and direction:
+                rising = direction.group(1) in {"rose", "up"}
+                if rising != (Decimal(value) > 0):
+                    failures.append(
+                        f"{claim.claim_id}: says {direction.group(1)!r} but cites {value}"
+                    )
+        measured = shown - POLICY_CONSTANTS
+        if measured and response.intent and response.intent.value != "definition" and not row_refs:
             failures.append(f"{claim.claim_id}: numeric claim without a row citation")
     if len({claim.claim_id for claim in response.claims}) != len(response.claims):
         failures.append("duplicate claim IDs")
@@ -348,6 +388,7 @@ def run_retrieval(backend: str, embedder_name: str) -> dict[str, Any]:
     report = base_report("retrieval")
     report |= {
         "passed": rate >= RETRIEVAL_TARGET,
+        "hits": hits,
         "backend": label,
         "summary": {
             "hit_rate": f"{hits}/{len(results)}",
@@ -420,6 +461,8 @@ def base_report(suite: str) -> dict[str, Any]:
 
 
 def percentiles(values: list[float]) -> dict[str, Any]:
+    if not values:  # e.g. every call failed before timing started
+        return {"n": 0, "p50": None, "p95": None}
     ordered = sorted(values)
     p95 = (
         statistics.quantiles(ordered, n=20, method="inclusive")[18]

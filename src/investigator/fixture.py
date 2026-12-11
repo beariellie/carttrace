@@ -19,6 +19,7 @@ from investigator.analytics.contracts import (
     QueryBudget,
 )
 from investigator.contracts import InvestigationRequest
+from investigator.dates import explicit_range
 from investigator.domain import (
     EXAMPLE_FOCUS,
     Breakdown,
@@ -37,8 +38,9 @@ HOLIDAY_DROP = ComparisonWindows.for_focus(EXAMPLE_FOCUS)
 class FixturePlanner:
     """Canned keyword planner for the shipped examples. The live planner is a model.
 
-    It recognises the preset questions and a few close phrasings, and otherwise falls back
-    to a comparison of the supplied period. Explicit form values always win.
+    It recognises the preset questions and close phrasings about the supported metrics,
+    segments and funnel. Anything else is out of scope rather than a guessed comparison.
+    Explicit form values always win.
     """
 
     def plan(self, request: InvestigationRequest) -> Plan:
@@ -50,15 +52,26 @@ class FixturePlanner:
             breakdown = request.breakdown
             return Plan(intent=Intent.DEFINITION, topic=topic, breakdown=breakdown)
         scope = request.previous_scope
-        focus = request.focus or (scope.focus if scope else None)
+        if request.focus is None and scope is None and ROLLING_DATE.search(text):
+            return Plan(intent=Intent.CLARIFY, clarify=ClarifyReason.ROLLING_DATE)
+        # A follow-up ("And then?") continues the last answer, so it needs no vocabulary.
+        if scope is None and not IN_SCOPE.search(text):
+            return Plan(intent=Intent.UNSUPPORTED, limit=Limit.OUT_OF_SCOPE)
+        # Same precedence as the model planner: the form, then dates written in the question
+        # (a conflict asks which), then the previous answer's period.
+        form = request.focus.to_domain() if request.focus else None
+        asked = explicit_range(request.question)
+        if form is not None and asked is not None and asked != form:
+            return Plan(intent=Intent.CLARIFY, clarify=ClarifyReason.CONFLICTING_DATES)
+        focus = form or asked or (scope.focus.to_domain() if scope else None)
         if focus is None:
             reason = ClarifyReason.ROLLING_DATE if ROLLING_DATE.search(text) else None
             return Plan(intent=Intent.CLARIFY, clarify=reason or ClarifyReason.NO_PERIOD)
         intent = Intent.FUNNEL if FUNNEL_PATTERN.search(text) else Intent.COMPARE
         breakdown = request.breakdown or _match(BREAKDOWN_PATTERNS, text)
-        if breakdown is None and request.focus is None and scope is not None:
+        if breakdown is None and form is None and asked is None and scope is not None:
             breakdown = scope.breakdown
-        return Plan(intent=intent, focus=focus.to_domain(), breakdown=breakdown)
+        return Plan(intent=intent, focus=focus, breakdown=breakdown)
 
 
 def _match[T](patterns: dict[T, re.Pattern[str]], text: str) -> T | None:
@@ -91,6 +104,14 @@ TOPIC_PATTERNS = {
     DefinitionTopic.EXPORT_DATES: re.compile(r"\b(dates?|time ?zone|periods?|weeks?)\b"),
 }
 ROLLING_DATE = re.compile(r"\b(yesterday|today|this (week|month)|last (week|month)|recent\w*)\b")
+# Positive vocabulary for the routes the fixture supports. A question with none of these
+# words ("What was the weather like?") is out of scope, even with a period set.
+IN_SCOPE = re.compile(
+    r"\b(revenue|sales|sold|purchas\w*|orders?|conversions?|transactions?|sessions?|traffic"
+    r"|visits?|funnel|checkout|cart|abandon\w*|drop(?:ped)?|devices?|desktop|mobile|tablet"
+    r"|channels?|medium|acquisition|organic|cpc|referral|email|shopp\w*|bought|buy\w*"
+    r"|ecommerce|trading|performance|results|what happened|how (?:did|are|were) we (?:do|doing))\b"
+)
 FUNNEL_PATTERN = re.compile(r"\b(funnel|drop(ped)? (out|off)|checkout|abandon\w*)\b")
 BREAKDOWN_PATTERNS = {
     Breakdown.DEVICE: re.compile(r"\bdevices?\b"),

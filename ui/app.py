@@ -79,17 +79,18 @@ def build_request(
     return body
 
 
-def scope_of(response: dict[str, Any], request: dict[str, Any]) -> dict[str, Any] | None:
-    """The validated focus and breakdown to offer for a follow-up, if the answer had one."""
-    if response.get("focus") is None or response.get("intent") != "compare":
-        return None
-    scope: dict[str, Any] = {"focus": response["focus"]}
-    breakdowns = [item["dimension"] for item in response["evidence"] if item["kind"] == "breakdown"]
-    if request.get("breakdown"):
-        scope["breakdown"] = request["breakdown"]
-    elif len(breakdowns) == 1:
-        scope["breakdown"] = breakdowns[0]
-    return scope
+def scope_of(response: dict[str, Any]) -> dict[str, Any] | None:
+    """The API's reusable scope for a follow-up, or None, which clears the last one."""
+    return response.get("scope")
+
+
+def describe_scope(scope: dict[str, Any] | None, labels: dict[str, str]) -> str:
+    if scope is None:
+        return "no reusable period yet"
+    text = f"{scope['focus']['start']} to {scope['focus']['end']}"
+    if scope.get("breakdown"):
+        text += f", {labels[scope['breakdown']].lower()}"
+    return text
 
 
 def format_value(value: Any) -> str:
@@ -202,6 +203,13 @@ def main() -> None:
     fixture = catalog["mode"] == "fixture"
     coverage_start = date.fromisoformat(catalog["coverage"]["start"])
     coverage_end = date.fromisoformat(catalog["coverage"]["end"])
+    # Fixture mode only has synthetic data for one focus week: offer just that week.
+    fixture_focus = catalog.get("fixture_focus")
+    pick_start, pick_end = (
+        (date.fromisoformat(fixture_focus["start"]), date.fromisoformat(fixture_focus["end"]))
+        if fixture_focus
+        else (coverage_start, coverage_end)
+    )
     default_focus = next((e["focus"] for e in catalog["examples"] if e.get("focus")), None)
     _init_state(st, default_focus, coverage_start)
 
@@ -230,19 +238,17 @@ def main() -> None:
         st.text_area("Question", key="question", max_chars=600, height=80)
         use_focus = st.checkbox("Set a focus period", key="use_focus")
         left, right, breakdown_column = st.columns(3)
-        left.date_input(
-            "Focus start", key="start", min_value=coverage_start, max_value=coverage_end
-        )
-        right.date_input("Focus end", key="end", min_value=coverage_start, max_value=coverage_end)
+        left.date_input("Focus start", key="start", min_value=pick_start, max_value=pick_end)
+        right.date_input("Focus end", key="end", min_value=pick_start, max_value=pick_end)
         breakdown_options = [NO_BREAKDOWN] + [d["id"] for d in catalog["dimensions"]]
-        labels = {NO_BREAKDOWN: "No breakdown"} | {
-            d["id"]: d["label"] for d in catalog["dimensions"]
-        }
+        # With no breakdown chosen the server may run up to two on its own, so say so.
+        labels = {NO_BREAKDOWN: "Automatic"} | {d["id"]: d["label"] for d in catalog["dimensions"]}
         breakdown_column.selectbox(
             "Breakdown", breakdown_options, key="breakdown", format_func=labels.__getitem__
         )
         reuse = st.checkbox(
-            "Follow up on the last answer's period",
+            "Follow up on the last answer's period "
+            f"({describe_scope(st.session_state.last_scope, labels)})",
             key="reuse",
             disabled=st.session_state.last_scope is None,
             help=(
@@ -254,6 +260,11 @@ def main() -> None:
             f"The sample covers {coverage_start} to {coverage_end}. The focus period can be up to "
             f"{catalog['max_focus_days']} days; it is compared with the same number of days "
             "just before it."
+            + (
+                f" This synthetic demo only has data for {pick_start} to {pick_end}."
+                if fixture_focus
+                else ""
+            )
         )
         submitted = st.form_submit_button("Investigate", type="primary")
 
@@ -273,8 +284,10 @@ def main() -> None:
         st.error(error)
         return
     st.session_state.last_response = response
-    st.session_state.last_scope = scope_of(response, body) or st.session_state.last_scope
-    _show(st, response)
+    st.session_state.last_scope = scope_of(response)
+    # The form above was drawn before this answer existed; draw the page again so the
+    # follow-up control names this answer's period, not the previous one.
+    st.rerun()
 
 
 def _init_state(st: Any, default_focus: dict | None, coverage_start: date) -> None:
@@ -347,7 +360,8 @@ def _show(st: Any, response: dict[str, Any] | None) -> None:
         execution = response["execution"]
         processed = execution.get("processed_bytes")
         st.caption(
-            f"Warehouse jobs: {execution['tool_calls']}"
+            f"Query slots used: {execution['tool_calls']} (a slot counts even if the cost "
+            "check refuses the query)"
             + (f" · processed bytes: {processed:,}" if processed is not None else "")
             + f" · request {response['request_id']}"
         )

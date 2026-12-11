@@ -4,6 +4,7 @@ import httpx
 
 from ui.app import (
     build_request,
+    describe_scope,
     error_message,
     escape_markdown,
     evidence_table,
@@ -35,21 +36,20 @@ def test_the_request_has_only_what_the_user_chose() -> None:
     }
 
 
-def test_only_comparisons_offer_a_follow_up_scope() -> None:
-    compare = {
-        "intent": "compare",
+def test_the_follow_up_scope_is_the_one_the_api_returned() -> None:
+    assert scope_of({"scope": {"focus": WEEK, "breakdown": None}}) == {
         "focus": WEEK,
-        "evidence": [{"kind": "overview"}, {"kind": "breakdown", "dimension": "device"}],
+        "breakdown": None,
     }
-    assert scope_of(compare, {}) == {"focus": WEEK, "breakdown": "device"}
-    drilled = compare | {
-        "evidence": [
-            {"kind": "breakdown", "dimension": "device"},
-            {"kind": "breakdown", "dimension": "first_user_medium"},
-        ]
-    }
-    assert scope_of(drilled, {}) == {"focus": WEEK}
-    assert scope_of({"intent": "definition", "focus": None, "evidence": []}, {}) is None
+    # An answer with no reusable scope clears the previous one instead of keeping it.
+    assert scope_of({"intent": "definition", "scope": None}) is None
+
+
+def test_the_follow_up_control_shows_the_dates_it_will_send() -> None:
+    labels = {"device": "Device category"}
+    scope = {"focus": {"start": "2020-12-14", "end": "2020-12-20"}, "breakdown": "device"}
+    assert describe_scope(scope, labels) == "2020-12-14 to 2020-12-20, device category"
+    assert describe_scope(None, labels) == "no reusable period yet"
 
 
 def test_numbers_are_grouped_and_missing_values_marked() -> None:

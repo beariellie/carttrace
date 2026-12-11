@@ -73,34 +73,66 @@ def describe_windows(windows: ComparisonWindows) -> str:
 def overview_claims(evidence: OverviewEvidence, revenue_complete: bool) -> list[Draft]:
     """One sentence per metric, each citing the row and field its number comes from."""
     drafts = []
+    missing = evidence.quality.missing_revenue_rows
     for row in evidence.rows:
-        text = _change_sentence(METRIC_LABELS[row.metric], row.focus, row.baseline, row.unit)
-        if row.metric is MetricId.PURCHASE_REVENUE_USD and not revenue_complete:
-            text += " Some purchase amounts are missing, so this uses recorded amounts only."
+        label = METRIC_LABELS[row.metric]
+        partial = row.metric is MetricId.PURCHASE_REVENUE_USD and not revenue_complete
+        if partial:
+            # Lead with what the figure is: recorded amounts, with the gaps beside it. The
+            # missing dollars are unknown, so the sentence makes no claim about them.
+            label = (
+                f"Recorded purchase revenue (leaving out {missing.focus:,} focus and "
+                f"{missing.baseline:,} baseline purchases with no amount)"
+            )
+        text = _change_sentence(label, row.focus, row.baseline, row.unit)
         field = RowField.DELTA if row.delta is not None else None
         drafts.append(Draft(text, (Ref(source_id=evidence.id, row_key=row.metric, field=field),)))
     return drafts
 
 
-def breakdown_claims(evidence: BreakdownEvidence, overview: OverviewEvidence) -> list[Draft]:
-    """Name the bucket that moved the most in the overall direction, citing its delta."""
-    by_revenue = _revenue_comparable(evidence, overview)
+def breakdown_claims(
+    evidence: BreakdownEvidence,
+    overview: OverviewEvidence,
+    asked_metric: MetricId | None = None,
+    asked_bucket: str | None = None,
+) -> list[Draft]:
+    """Report the bucket the question named, then the bucket that moved the most.
+
+    Buckets are ranked on the metric the question asked about: purchase events when it asked
+    about purchases, otherwise revenue when every amount is present, otherwise events.
+    """
+    by_revenue = _revenue_comparable(evidence, overview) and (
+        asked_metric is not MetricId.PURCHASE_EVENTS
+    )
     metric = MetricId.PURCHASE_REVENUE_USD if by_revenue else MetricId.PURCHASE_EVENTS
-    overall = _overview_row(overview, metric).delta
     label = evidence.label[0].lower() + evidence.label[1:]
+    drafts = []
+    named = next((row for row in evidence.rows if row.bucket == asked_bucket), None)
+    if named is not None:
+        drafts.append(_bucket_claim(evidence, named, by_revenue, f"By {label}, {named.bucket}:"))
+    overall = _overview_row(overview, metric).delta
     if not overall:
         text = f"{METRIC_LABELS[metric]} did not change overall, so no {label} is highlighted."
-        return [Draft(text, (Ref(source_id=evidence.id),))]
+        return [*drafts, Draft(text, (Ref(source_id=evidence.id),))]
     movers = [row for row in evidence.rows if _same_sign(_bucket_delta(row, by_revenue), overall)]
     if not movers:
         text = f"No {label} moved in the same direction as the overall change."
-        return [Draft(text, (Ref(source_id=evidence.id),))]
+        return [*drafts, Draft(text, (Ref(source_id=evidence.id),))]
     # max() keeps the first of equal values, so ties fall back to the fixed bucket order.
     top = max(movers, key=lambda row: abs(_bucket_delta(row, by_revenue)))
-    focus, baseline, unit, field = _bucket_values(top, by_revenue)
+    if top is named:
+        return drafts
+    lead = f"By {label}, {top.bucket} moved the most:"
+    return [*drafts, _bucket_claim(evidence, top, by_revenue, lead)]
+
+
+def _bucket_claim(
+    evidence: BreakdownEvidence, row: BreakdownRow, by_revenue: bool, lead: str
+) -> Draft:
+    metric = MetricId.PURCHASE_REVENUE_USD if by_revenue else MetricId.PURCHASE_EVENTS
+    focus, baseline, unit, field = _bucket_values(row, by_revenue)
     change = _change_sentence(METRIC_LABELS[metric].lower(), focus, baseline, unit)
-    text = f"By {label}, {top.bucket} moved the most: {change}"
-    return [Draft(text, (Ref(source_id=evidence.id, row_key=top.bucket, field=field),))]
+    return Draft(f"{lead} {change}", (Ref(source_id=evidence.id, row_key=row.bucket, field=field),))
 
 
 def _revenue_comparable(evidence: BreakdownEvidence, overview: OverviewEvidence) -> bool:
@@ -140,7 +172,7 @@ def _same_sign(value: Amount, reference: Amount) -> bool:
     return value != 0 and (value > 0) == (reference > 0)
 
 
-def funnel_claims(evidence: FunnelEvidence) -> list[Draft]:
+def funnel_claims(evidence: FunnelEvidence, abandonment: bool = False) -> list[Draft]:
     rows = {row.stage: row for row in evidence.rows}
     started, purchased = rows[FunnelStage.STARTED], rows[FunnelStage.PURCHASED]
     drafts = [
@@ -149,10 +181,37 @@ def funnel_claims(evidence: FunnelEvidence) -> list[Draft]:
             (Ref(source_id=evidence.id, row_key=started.stage, field=RowField.DELTA),),
         )
     ]
+    if abandonment:
+        drafts.append(_abandonment_claim(evidence))
     if purchased.cumulative_rate_change_pp is not None:
         drafts.append(_completion_claim(evidence.id, purchased))
     drafts.append(_largest_decline_claim(evidence))
     return drafts
+
+
+def _abandonment_claim(evidence: FunnelEvidence) -> Draft:
+    """Checkout abandonment is the share of checkout sessions that did not go on to purchase."""
+    index = len(evidence.rows) - 1  # the purchase stage; its step rate starts from checkout
+    purchased = evidence.rows[index]
+    if index not in comparable_steps(evidence) or purchased.step_rate_change_pp is None:
+        text = (
+            "Checkout abandonment is not compared: fewer than "
+            f"{MIN_STEP_DENOMINATOR} sessions reached checkout in one of the periods."
+        )
+        return Draft(text, (Ref(source_id=evidence.id),))
+    assert purchased.focus_step_rate_pct is not None
+    assert purchased.baseline_step_rate_pct is not None
+    change = purchased.step_rate_change_pp
+    direction = "rose" if change < 0 else "fell" if change > 0 else "did not change"
+    text = (
+        f"Of sessions that reached checkout, {purchased.focus_step_rate_pct}% went on to "
+        f"purchase, {_pp_change(change)} from {purchased.baseline_step_rate_pct}%. Checkout "
+        f"abandonment therefore {direction}: {100 - purchased.focus_step_rate_pct}% of "
+        f"checkout sessions did not purchase, against {100 - purchased.baseline_step_rate_pct}% "
+        "before."
+    )
+    ref = Ref(source_id=evidence.id, row_key=purchased.stage, field=RowField.STEP_RATE_CHANGE_PP)
+    return Draft(text, (ref,))
 
 
 def _completion_claim(evidence_id: str, purchased: FunnelRow) -> Draft:
@@ -329,6 +388,36 @@ def breakdown_unavailable(label: str, reason: str) -> ResponseWarning:
     return ResponseWarning(
         code=WarningCode.BREAKDOWN_UNAVAILABLE,
         message=f"The {label.lower()} breakdown is not included: {reason}",
+    )
+
+
+def drill_down_deadline() -> ResponseWarning:
+    return ResponseWarning(
+        code=WarningCode.DEADLINE_REACHED,
+        message=(
+            "The request's time limit ended the search for what drove the change, so not "
+            "every breakdown ran. The figures shown are complete for what did run."
+        ),
+    )
+
+
+def sessions_by_segment_unavailable(label: str) -> ResponseWarning:
+    return ResponseWarning(
+        code=WarningCode.BREAKDOWN_METRIC_UNAVAILABLE,
+        message=(
+            f"Sessions by {label.lower()} are not available: breakdowns count purchase rows, "
+            "so no breakdown query was run. The overall session change is reported above."
+        ),
+    )
+
+
+def funnel_unavailable(reason: str) -> ResponseWarning:
+    return ResponseWarning(
+        code=WarningCode.FUNNEL_UNAVAILABLE,
+        message=(
+            "The funnel comparison you asked for could not be completed, so this answer gives "
+            f"the overview only and makes no claim about funnel stages: {reason}"
+        ),
     )
 
 

@@ -102,6 +102,7 @@ def build_investigator(settings: Settings) -> Investigator:
             retriever=keyword,
             cards=canonical_cards(chunks),
             mode=settings.mode,
+            backends={"planner": "fixture rules", "retrieval": "keyword"},
         )
     if settings.live is None:
         raise ConfigError("Live mode needs its settings; build them with Settings.from_env().")
@@ -115,6 +116,10 @@ def build_investigator(settings: Settings) -> Investigator:
         retriever=_live_retriever(live, keyword),
         cards=canonical_cards(chunks),
         mode=settings.mode,
+        backends={
+            "planner": f"ollama:{live.llm_model}",
+            "retrieval": "pgvector, keyword fallback" if live.database_url else "keyword",
+        },
     )
 
 

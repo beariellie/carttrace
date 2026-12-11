@@ -134,18 +134,18 @@ uv run python -m eval.runner planners --models ollama:qwen3:4b ollama:qwen3:8b
 
 Each run writes JSON and a Markdown summary to `eval/results/` (git-ignored). Expected values in [`eval/cases.jsonl`](eval/cases.jsonl) were calculated by hand from the synthetic inputs, not by the application's metric code. The harness also checks citations itself, independently of the application's validator. The retrieval set is separate from the route cases and passes question text only, with no planner topic.
 
-Fixture results, 2026-12-08 (Python 3.12, ARM laptop, in-process):
+Fixture results, 2026-12-11 (Python 3.12, ARM laptop, in-process). The route suite also runs [`eval/question_grain_cases.jsonl`](eval/question_grain_cases.jsonl): two cases checking that an answer stays on the metric or segment the question names. They are kept apart from the 24 spec cases, which the planner comparison reuses as its tuning set.
 
 | Measure | Result |
 | --- | --- |
-| Route cases passed | 24/24 (compare 6, drill-down 4, funnel 4, definition 4, clarify/coverage 3, unsupported 3) |
-| Intent accuracy | 24/24 |
-| Metric checks within tolerance | 140/140 (integers exact, dollars ±0.01, rates ±0.1 points) |
-| Citation integrity | 24/24 |
+| Route cases passed | 26/26: the 24 spec cases (compare 6, drill-down 4, funnel 4, definition 4, clarify/coverage 3, unsupported 3) and 2 question-grain cases |
+| Intent accuracy | 26/26 |
+| Metric checks within tolerance | 160/160 (integers exact, dollars ±0.01, rates ±0.1 points) |
+| Citation integrity | 26/26: every reference resolves, and every claim shows the value it cites with a direction word that matches its sign |
 | Policy failures | 0; every definition, clarification and refusal ran 0 warehouse jobs |
-| Latency p50 / p95 (n=24) | about 1 ms / 4 ms in-process, synthetic data, no model |
+| Latency p50 / p95 (n=26) | about 1 ms / 4 ms in-process, synthetic data, no model |
 | Cost | $0 |
-| Retrieval, keyword/tag search | 8/10 hits in the top four (target 9/10, not met) |
+| Retrieval, keyword/tag search | 8/10 hits in the top four (target 9/10, not met). CI fails if it drops below this 8/10 baseline |
 | Retrieval, embeddings (pgvector, `nomic-embed-text`) | 10/10 hits in the top four (target met); 22 ms p50, 94 ms p95 including the embedding call |
 
 The keyword search misses two paraphrases that share no words with their cards ("phones and computers" for device category, "path from landing to buying" for the funnel). The corpus was not re-tagged to fit the held-out set. Embedding search closes the gap: both paraphrases rank their card first. It was measured on Postgres 18 with pgvector 0.8.7 (Homebrew) and Ollama on the same laptop; the Compose image uses Postgres 17 with the same pgvector. The `db` tests also pass against that server.
@@ -171,7 +171,9 @@ The drill-down preset returns `partial` in live mode, and that is correct: some 
 - **Tuning:** the 24 route cases. The prompt wording was adjusted while looking at local results on these, so they flatter every model a little.
 - **Held-out:** 24 planner cases written before the prompt was frozen and never used to change it.
 
-A plan counts as right only when every expected field matches (intent, breakdown, clarification reason, limit, topic, dates). Drill-down agreement is measured against the deterministic rule decider on the fixture's two decision points. Each model gets one untimed warm-up call first.
+A plan counts as right only when every expected field matches (intent, breakdown, clarification reason, limit, topic, dates). Drill-down agreement is measured against the deterministic rule decider on the fixture's two decision points, both from the same holiday decline: that shows agreement on one trajectory, not that the model chooses well in general. Each model gets one untimed warm-up call first.
+
+These runs predate the stricter date rule added on 2026-12-11, which accepts a model's period only when the question names it. Both dated held-out questions use ISO dates, which the new rule accepts, so the scores above are unaffected; they were not re-run.
 
 | Model | Held-out intent | Held-out plan | Tuning plan | Drill-down agreement | Repairs | Tokens in/out | Planning p50 / p95 |
 | --- | --- | --- | --- | --- | --- | --- | --- |

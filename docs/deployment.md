@@ -18,7 +18,7 @@ No paid model API is used anywhere: planning, drill-down decisions, embeddings a
 
 1. Sign in for BigQuery: `gcloud auth application-default login`. The BigQuery sandbox's free tier is enough.
 2. Install Ollama and pull the models: `ollama pull qwen3:8b` and `ollama pull nomic-embed-text`.
-3. Copy `.env.example` to `.env` and set `BQ_PROJECT_ID`. Keep `.env` out of git (it is ignored) and never commit the project ID.
+3. Copy `.env.example` to `.env` and set `BQ_PROJECT_ID`. Keep `.env` out of git (it is ignored) and never commit the project ID. Leave `DATABASE_URL` commented out unless a seeded pgvector database is running: if it is set, every question first tries that database.
 4. Start the API and UI:
 
 ```bash
@@ -27,6 +27,13 @@ uv run streamlit run ui/app.py
 ```
 
 Without `DATABASE_URL`, retrieval uses the bundled keyword search.
+
+Check which backend will serve the first answer before asking it. `/readyz` reports the configuration without starting any call:
+
+- **Keyword only:** `curl -s localhost:8000/readyz` shows `"retrieval": "keyword"`. Ask "What counts as a session?": the answer is `complete`, uses 0 query slots and has no `retrieval_degraded` warning.
+- **Seeded pgvector:** `/readyz` shows `"retrieval": "pgvector, keyword fallback"`. The same question must also come back with no `retrieval_degraded` warning. If it has one, the database or the embedding model is not reachable and keyword search answered instead.
+
+The API logs one JSON line per event to stderr, each with the request's ID: the planner and decider calls (attempts, tokens, latency, the model Ollama served), every BigQuery job (job ID, estimated, processed and billed bytes), refusals before submission, jobs whose completion was not observed, and a summary per request. Question text and credentials are never logged.
 
 ## Live mode with Docker Compose
 
@@ -99,12 +106,20 @@ Docker Desktop 29.10.1 on an ARM laptop, with Ollama on the host:
 
 ## Operator checklist
 
-- [ ] `uv run pytest -m "not live"` passes, and `uv run python -m eval.runner routes` reports 24/24.
+- [ ] `uv run pytest -m "not live"` passes, and `uv run python -m eval.runner routes` reports 26/26.
 - [ ] `BQ_PROJECT_ID=... uv run pytest -m live` passes: every template's dry run fits the cap.
 - [ ] `BQ_PROJECT_ID=... uv run python -m eval.live_gold` reports 4/4 against `eval/live_gold.json`. This processes about 670 MiB.
 - [ ] `ollama list` shows the configured `LLM_MODEL` and `EMBEDDING_MODEL`.
 - [ ] Ask one question to load the model before a demo.
 
 ## Known gaps
+
+These came out of the 2026-12-11 code review and are deliberately left open:
+
+- **Export coverage at runtime.** The EDA found all 92 daily shards, and dates are checked against fixed endpoints. A shard deleted later would make its day look like zero sales. Checking coverage before each query would change the live templates and need a paid re-run of the gold cases, so it waits until the data source can change (a second dataset).
+- **A second gold period.** The four gold cases cover one paired week. A January window, where 24.9% of purchase rows have no amount, would test the partial-revenue path on real data. It needs about 700 MiB of BigQuery processing, so it waits for approval.
+- **Drill-down benchmark.** Model against rule is scored on two decision points from one trajectory. A fair test needs frozen scenarios (flat revenue, a count drop, missing amounts, small denominators) labelled by an analyst.
+- **Citations in the page.** Each finding names its evidence row in text; the reader still finds that row in the table below by hand.
+- **Readiness depth.** `/readyz` reports configured backends; it does not check that the corpus is seeded or the model is pulled.
 
 - No authentication, TLS or multi-user isolation. Keep it on loopback.

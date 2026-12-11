@@ -27,8 +27,8 @@ jobs:
         run: uv run python -m scripts.kb validate
       - name: Fixture evaluation (24 route cases)
         run: uv run python -m eval.runner routes
-      - name: Retrieval evaluation (keyword backend, reported)
-        run: uv run python -m eval.runner retrieval
+      - name: Retrieval evaluation (keyword backend; fails below the accepted 8/10 baseline)
+        run: uv run python -m eval.runner retrieval --min-hits 8
 
   pgvector:
     runs-on: ubuntu-latest
@@ -85,6 +85,8 @@ jobs:
         run: |
           uv sync --locked
           uv run python -m scripts.smoke
+      - name: The UI image's own page answers every preset (not the checkout's copy)
+        run: docker compose exec -T ui python -m scripts.page_check
       - name: Service logs
         if: failure()
         run: docker compose logs --no-color

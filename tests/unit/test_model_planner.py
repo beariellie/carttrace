@@ -158,8 +158,10 @@ class ColdModel(ScriptedModel):
     def __init__(self, *replies, clock: list[float], load_error: Exception | None = None):
         super().__init__(*replies)
         self.clock, self.load_error, self.loaded = clock, load_error, False
+        self.load_timeouts: list[float] = []
 
-    def prepare(self) -> None:
+    def prepare(self, timeout_s: float) -> None:
+        self.load_timeouts.append(timeout_s)
         if self.load_error:
             raise self.load_error
         self.clock[0] += 30.0  # far longer than the 10-second planning budget
@@ -210,3 +212,41 @@ def test_the_schema_forbids_extra_fields_and_server_only_reasons() -> None:
     assert DRAFT_SCHEMA["additionalProperties"] is False
     clarify = DRAFT_SCHEMA["properties"]["clarify"]["anyOf"][0]["enum"]
     assert "conflicting_dates" not in clarify and "unreadable" not in clarify
+
+
+def test_a_count_in_the_question_does_not_admit_an_invented_week() -> None:
+    model = ScriptedModel(draft(focus_start="2020-12-21", focus_end="2020-12-27"))
+    result, _ = plan(model, "Compare the 2 device categories")
+    assert result.intent is Intent.CLARIFY and result.clarify is ClarifyReason.NO_PERIOD
+
+
+def test_a_range_with_only_one_named_end_asks_for_the_period() -> None:
+    model = ScriptedModel(draft(focus_start="2020-12-14", focus_end="2020-12-23"))
+    result, _ = plan(model, "How did revenue change from 14 December?")
+    assert result.intent is Intent.CLARIFY and result.clarify is ClarifyReason.NO_PERIOD
+
+
+@pytest.mark.parametrize(
+    ("question", "start", "end"),
+    [
+        ("How did sessions change between 2020-12-14 and 2020-12-20?", "2020-12-14", "2020-12-20"),
+        ("Revenue from 14 Dec to 20 Dec 2020?", "2020-12-14", "2020-12-20"),
+        ("What happened in the week of December 21st?", "2020-12-21", "2020-12-27"),
+        ("How did January 2021 go?", "2021-01-01", "2021-01-31"),
+    ],
+)
+def test_a_period_written_in_the_question_is_accepted(question: str, start: str, end: str) -> None:
+    result, _ = plan(ScriptedModel(draft(focus_start=start, focus_end=end)), question)
+    assert result.focus == DateWindow(date.fromisoformat(start), date.fromisoformat(end))
+
+
+def test_a_year_the_question_contradicts_is_rejected() -> None:
+    model = ScriptedModel(draft(focus_start="2020-01-04", focus_end="2020-01-10"))
+    result, _ = plan(model, "What happened in the week of 4 January 2021?")
+    assert result.intent is Intent.CLARIFY
+
+
+def test_a_follow_up_naming_a_new_week_uses_that_week() -> None:
+    model = ScriptedModel(draft(focus_start="2020-12-14", focus_end="2020-12-20"))
+    result, _ = plan(model, "And for 2020-12-14 to 2020-12-20?", previous_scope={"focus": WEEK})
+    assert result.focus == DateWindow(date(2020, 12, 14), date(2020, 12, 20))

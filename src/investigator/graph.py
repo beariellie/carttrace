@@ -11,10 +11,11 @@ it says done, both dimensions have run, or the request reaches its decision, job
 limit. Every route ends at END.
 """
 
+import logging
 import operator
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated, Protocol, TypedDict
 from uuid import UUID
 
@@ -31,10 +32,12 @@ from investigator.analytics.contracts import (
     Warehouse,
     WarehouseError,
 )
+from investigator.asked import Asked, asked_for
 from investigator.catalog import (
     CLARIFY_MESSAGES,
     DIMENSION_LABELS,
     EXAMPLE_HINT,
+    FIXTURE_DATA,
     GA4_SAMPLE,
     LIMIT_MESSAGES,
     SUGGESTION,
@@ -49,6 +52,7 @@ from investigator.contracts import (
     InvestigationResponse,
     OverviewEvidence,
     ResponseWarning,
+    Scope,
     Source,
     Stage,
     StageStatus,
@@ -64,6 +68,7 @@ from investigator.domain import (
     DrillDownDecision,
     Intent,
     Limit,
+    MetricId,
     Mode,
     Plan,
     Status,
@@ -87,14 +92,21 @@ from investigator.render import (
     chunk_sources,
     definition_chunks,
     definition_claims,
+    drill_down_deadline,
     funnel_claims,
+    funnel_unavailable,
     funnel_warnings,
     number_claims,
     overview_claims,
     overview_warnings,
     retrieval_degraded,
+    sessions_by_segment_unavailable,
 )
+from investigator.request_context import BREAKDOWN_RESERVE_S, request_scope
 from investigator.retrieval import Chunk, RetrievalQuery, Retrieved, Retriever
+
+logger = logging.getLogger(__name__)
+DEADLINE_STOP = "deadline reached"
 
 RECURSION_LIMIT = 12
 # Spec §8: external operations must finish by second 57 of the 60-second request deadline.
@@ -119,6 +131,8 @@ class InvestigationState(TypedDict, total=False):
     request: InvestigationRequest
     budget: QueryBudget
     plan: Plan
+    asked: Asked
+    unanswerable: bool  # the question asks for a grain no template provides
     retrieved: Retrieved
     windows: ComparisonWindows
     overview: OverviewResult
@@ -128,6 +142,8 @@ class InvestigationState(TypedDict, total=False):
     decisions: int
     loop_done: bool
     funnel: FunnelResult
+    funnel_failed: bool
+    deadline_stopped: bool
     status: Status
     answer: str
     claims: list[Claim]
@@ -180,7 +196,9 @@ class Investigator:
         cards: dict[DefinitionTopic, Chunk],
         mode: Mode,
         clock: Callable[[], float] = time.monotonic,
+        backends: dict[str, str] | None = None,
     ) -> None:
+        self.backends = backends or {}  # what serves each port, for /readyz
         self._planner = planner
         self._warehouse = warehouse
         self._decider = decider
@@ -190,15 +208,36 @@ class Investigator:
         self._clock = clock
         self._graph = self._build()
 
-    def investigate(self, request: InvestigationRequest, request_id: UUID) -> InvestigationResponse:
+    def investigate(
+        self,
+        request: InvestigationRequest,
+        request_id: UUID,
+        byte_allowance: int | None = None,
+    ) -> InvestigationResponse:
+        budget = QueryBudget.starting_now(WAREHOUSE_DEADLINE_S, self._clock)
+        budget.byte_allowance = byte_allowance
         initial: InvestigationState = {
             "request": request,
-            "budget": QueryBudget.starting_now(WAREHOUSE_DEADLINE_S, self._clock),
+            "budget": budget,
             "warnings": [],
             "stages": [],
         }
-        state = self._graph.invoke(initial, config={"recursion_limit": RECURSION_LIMIT})
-        return self._response(state, request_id)
+        with request_scope(str(request_id), initial["budget"].remaining_s):
+            started = self._clock()
+            state = self._graph.invoke(initial, config={"recursion_limit": RECURSION_LIMIT})
+            response = self._response(state, request_id)
+            logger.info(
+                "investigation finished",
+                extra={
+                    "status": response.status.value,
+                    "intent": response.intent.value if response.intent else None,
+                    "stages": [f"{stage.name}:{stage.status.value}" for stage in state["stages"]],
+                    "query_slots_used": response.execution.tool_calls,
+                    "processed_bytes": response.execution.processed_bytes,
+                    "elapsed_s": round(self._clock() - started, 3),
+                },
+            )
+            return response
 
     def _build(self):
         builder = StateGraph(InvestigationState)
@@ -218,7 +257,7 @@ class Investigator:
         builder.add_conditional_edges("retrieve", _after_retrieve, ["define", "overview"])
         builder.add_edge("define", END)
         builder.add_conditional_edges(
-            "overview", _after_overview, ["funnel", "breakdown", "decide", END]
+            "overview", _after_overview, ["funnel", "breakdown", "decide", "render", END]
         )
         builder.add_conditional_edges("decide", _after_decide, ["breakdown", "render"])
         builder.add_conditional_edges("breakdown", _after_breakdown, ["decide", "render"])
@@ -227,8 +266,13 @@ class Investigator:
         return builder.compile()
 
     def _plan(self, state: InvestigationState) -> InvestigationState:
-        plan = self._planner.plan(state["request"])
-        return {"plan": plan, **_validate(plan)}
+        request = state["request"]
+        plan = self._planner.plan(request)
+        asked = asked_for(request.question)
+        # A named segment ("tablet sales") implies its dimension when nothing else chose one.
+        if plan.intent is Intent.COMPARE and plan.breakdown is None and asked.dimension():
+            plan = replace(plan, breakdown=asked.dimension())
+        return {"plan": plan, "asked": asked, **_validate(plan)}
 
     def _retrieve(self, state: InvestigationState) -> InvestigationState:
         query = RetrievalQuery(state["request"].question, _retrieval_topics(state["plan"]))
@@ -260,6 +304,15 @@ class Investigator:
             overview = self._warehouse.get_overview(state["windows"], state["budget"])
         except DataUnavailableError as error:
             return _stop("overview", Status.INSUFFICIENT_DATA, str(error))
+        if _sessions_by_segment(state):
+            dimension = state["plan"].breakdown
+            assert dimension is not None
+            return {
+                "overview": overview,
+                "unanswerable": True,
+                "warnings": [sessions_by_segment_unavailable(DIMENSION_LABELS[dimension])],
+                "stages": _ok("overview"),
+            }
         return {"overview": overview, "stages": _ok("overview")}
 
     def _decide(self, state: InvestigationState) -> InvestigationState:
@@ -267,6 +320,14 @@ class Investigator:
         remaining = tuple(dimension for dimension in Breakdown if dimension not in attempted)
         decisions = state.get("decisions", 0)
         stop = _loop_limit(remaining, decisions, state["budget"])
+        if stop == DEADLINE_STOP:
+            # The analyst asked what drove the change and the clock ended the search: say so.
+            return {
+                "loop_done": True,
+                "deadline_stopped": True,
+                "warnings": [drill_down_deadline()],
+                "stages": [Stage(name="decide", status=StageStatus.STOPPED, detail=stop)],
+            }
         if stop:
             return {"loop_done": True, "stages": _ok("decide", f"stopped: {stop}")}
         gathered = _gather(state)
@@ -312,9 +373,16 @@ class Investigator:
     def _funnel(self, state: InvestigationState) -> InvestigationState:
         try:
             funnel = self._warehouse.get_funnel(state["windows"], state["budget"])
+            verify_funnel(state["overview"], funnel)
         except DataUnavailableError as error:
             return _stop("funnel", Status.INSUFFICIENT_DATA, str(error))
-        verify_funnel(state["overview"], funnel)
+        except (WarehouseError, VerificationError) as error:
+            # The overview is already verified and paid for: answer with it, say what is missing.
+            return {
+                "funnel_failed": True,
+                "warnings": [funnel_unavailable(_failure_reason(error))],
+                "stages": [Stage(name="funnel", status=StageStatus.STOPPED)],
+            }
         if funnel.focus.started == 0 or funnel.baseline.started == 0:
             answer = (
                 "No valid sessions started in one of the periods, so the funnel can't be compared."
@@ -327,7 +395,7 @@ class Investigator:
         overview = state["overview"]
         warnings = overview_warnings(overview)
         if gathered.funnel is not None:
-            drafts = funnel_claims(gathered.funnel)
+            drafts = funnel_claims(gathered.funnel, abandonment=state["asked"].abandonment)
             warnings += funnel_warnings(gathered.funnel)
             status = Status.COMPLETE
         else:
@@ -335,15 +403,22 @@ class Investigator:
                 overview.focus.revenue_complete and overview.baseline.revenue_complete
             )
             drafts = overview_claims(gathered.overview, revenue_complete)
+            asked = state["asked"]
             for item in gathered.breakdowns:
-                drafts += breakdown_claims(item, gathered.overview)
+                bucket = asked.buckets.get(item.dimension)
+                drafts += breakdown_claims(item, gathered.overview, asked.metric, bucket)
                 warnings += breakdown_warnings(item)
             failed = len(state.get("attempted", [])) > len(state.get("breakdowns", []))
+            failed = failed or any(
+                state.get(flag, False)
+                for flag in ("funnel_failed", "unanswerable", "deadline_stopped")
+            )
             status = Status.COMPLETE if revenue_complete and not failed else Status.PARTIAL
         if state["retrieved"].degraded:
             status = Status.PARTIAL
         claims = number_claims(drafts)
-        sources = [GA4_SAMPLE, *chunk_sources(state["retrieved"].chunks)]
+        data = [GA4_SAMPLE] if self.mode is Mode.LIVE else [FIXTURE_DATA, GA4_SAMPLE]
+        sources = [*data, *chunk_sources(state["retrieved"].chunks)]
         evidence = gathered.items()
         verify_citations(claims, evidence, sources)
         return {
@@ -374,12 +449,21 @@ class Investigator:
             evidence=state.get("evidence", []),
             sources=state.get("sources", []),
             warnings=synthetic + state["warnings"],
+            scope=_reusable_scope(state),
             execution=Execution(
                 stages=state["stages"],
                 tool_calls=budget.jobs_used,
                 processed_bytes=budget.processed_bytes if live else None,
             ),
         )
+
+
+def _reusable_scope(state: InvestigationState) -> Scope | None:
+    """Only a period the warehouse actually answered for can be offered for a follow-up."""
+    if "overview" not in state or state["status"] is Status.INSUFFICIENT_DATA:
+        return None
+    plan = state["plan"]
+    return Scope(focus=Window.of(state["windows"].focus), breakdown=plan.breakdown)
 
 
 def _validate(plan: Plan) -> InvestigationState:
@@ -416,8 +500,8 @@ def _loop_limit(remaining: tuple[Breakdown, ...], decisions: int, budget: QueryB
         return "decision limit reached"
     if budget.jobs_used >= budget.max_jobs:
         return "query limit reached"
-    if budget.remaining_s() <= 0:
-        return "deadline reached"
+    if budget.remaining_s() <= BREAKDOWN_RESERVE_S:
+        return DEADLINE_STOP
     return ""
 
 
@@ -478,7 +562,19 @@ def _after_overview(state: InvestigationState) -> str:
         return END
     if plan.intent is Intent.FUNNEL:
         return "funnel"
+    if state["asked"].metric is MetricId.SESSIONS:
+        # Breakdowns count purchase rows, so they cannot explain sessions; the overview does.
+        return "render"
     return "breakdown" if plan.breakdown is not None else "decide"
+
+
+def _sessions_by_segment(state: InvestigationState) -> bool:
+    plan = state["plan"]
+    return (
+        plan.intent is Intent.COMPARE
+        and plan.breakdown is not None
+        and state["asked"].metric is MetricId.SESSIONS
+    )
 
 
 def _after_decide(state: InvestigationState) -> str:

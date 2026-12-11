@@ -74,3 +74,26 @@ def test_missing_and_rolling_dates_ask_for_a_period() -> None:
 def test_explicit_dates_resolve_a_rolling_phrase() -> None:
     result = plan("How did revenue change this week?")
     assert result.intent is Intent.COMPARE and result.focus == HOLIDAY.to_domain()
+
+
+@pytest.mark.parametrize(
+    "question", ["What was the weather like?", "Tell me a joke", "Who won the match?"]
+)
+def test_an_unrelated_question_is_out_of_scope_even_with_a_period(question: str) -> None:
+    result = plan(question)
+    assert result.intent is Intent.UNSUPPORTED and result.limit is Limit.OUT_OF_SCOPE
+
+
+def test_a_supported_paraphrase_is_still_answered() -> None:
+    assert plan("How did trading look for shoppers on mobile?").intent is Intent.COMPARE
+
+
+def test_iso_dates_in_the_question_are_used_without_a_form_period() -> None:
+    result = plan("How did sessions change between 2020-12-14 and 2020-12-20?", focus=None)
+    assert result.intent is Intent.COMPARE
+    assert (result.focus.start, result.focus.end) == (date(2020, 12, 14), date(2020, 12, 20))
+
+
+def test_iso_dates_that_contradict_the_form_ask_which() -> None:
+    result = plan("Compare revenue for 2020-12-14 to 2020-12-20")
+    assert result.clarify is ClarifyReason.CONFLICTING_DATES

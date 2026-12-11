@@ -55,6 +55,15 @@ GA4_SAMPLE = Source(
     url=GA4_SAMPLE_GUIDE_URL,
 )
 
+# Fixture answers come from this module's made-up aggregates, not from the GA4 sample. The
+# sample is still listed after it, as the methodology the fixture imitates.
+FIXTURE_DATA = Source(
+    id="synthetic_fixture",
+    kind="dataset",
+    title="Synthetic aggregate fixture: made-up figures for the demo, not GA4 results",
+    url="src/investigator/fixture.py",
+)
+
 
 TOPIC_LABELS = {
     DefinitionTopic.SESSIONS: "sessions",
@@ -147,6 +156,7 @@ def build_catalog(mode: Mode) -> Catalog:
     return Catalog(
         mode=mode,
         coverage=Window.of(COVERAGE),
+        fixture_focus=Window.of(EXAMPLE_FOCUS) if mode is Mode.FIXTURE else None,
         max_focus_days=MAX_FOCUS_DAYS,
         metrics=[
             MetricInfo(id=metric, label=label, unit=METRIC_UNITS[metric])

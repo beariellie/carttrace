@@ -172,6 +172,9 @@ class QueryBudget:
     max_jobs: int = MAX_JOBS_PER_REQUEST
     jobs_used: int = 0
     processed_bytes: int = 0
+    # An optional ceiling on bytes across the request, checked against each dry-run estimate
+    # before submission. Validation scripts use it to keep a whole run inside a stated cost.
+    byte_allowance: int | None = None
 
     @classmethod
     def starting_now(
@@ -189,6 +192,14 @@ class QueryBudget:
         if self.remaining_s() <= 0:
             raise QueryTimeoutError("the request deadline passed before the query could start")
         self.jobs_used += 1
+
+    def check_estimate(self, estimate: int) -> None:
+        """Refuse a job whose dry-run estimate would take the request past its allowance."""
+        allowance = self.byte_allowance
+        if allowance is not None and self.processed_bytes + estimate > allowance:
+            raise QueryBudgetError(
+                f"estimate {estimate} bytes would pass the {allowance}-byte allowance"
+            )
 
 
 class Warehouse(Protocol):

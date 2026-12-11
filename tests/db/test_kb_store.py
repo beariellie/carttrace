@@ -103,6 +103,29 @@ def test_on_topic_chunks_rank_first(database: str, topic: DefinitionTopic) -> No
     assert on_topic == sorted(on_topic, reverse=True)
 
 
+@pytest.mark.parametrize("topic", list(DefinitionTopic))
+def test_an_untagged_card_never_outranks_on_topic_cards(
+    database: str, topic: DefinitionTopic
+) -> None:
+    """The production query shape: planner topics plus text that matches an untagged card.
+
+    The untagged card is the closest vector, so only the on-topic ordering keeps it below.
+    """
+    seed(database, CHUNKS, HashingEmbedder())
+    retriever = PgVectorRetriever(database, HashingEmbedder(), timeout_s=3.0)
+    untagged = [
+        chunk for chunk in CHUNKS if chunk.topic is None and TOPIC_TAGS[topic] not in chunk.tags
+    ]
+    assert untagged, "the corpus needs an untagged card for this check"
+    for filler in untagged:
+        result = retriever.search(RetrievalQuery(filler.body, (topic,)))
+        on_topic = [
+            chunk.topic == topic or TOPIC_TAGS[topic] in chunk.tags for chunk in result.chunks
+        ]
+        assert any(on_topic)
+        assert on_topic == sorted(on_topic, reverse=True), filler.chunk_id
+
+
 def test_stored_chunks_round_trip(database: str) -> None:
     seed(database, CHUNKS, HashingEmbedder())
     retriever = PgVectorRetriever(database, HashingEmbedder(), timeout_s=3.0)

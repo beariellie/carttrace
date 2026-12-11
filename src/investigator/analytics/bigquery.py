@@ -30,6 +30,7 @@ from investigator.analytics.contracts import (
     QueryBudgetError,
     QueryFailedError,
     QueryTimeoutError,
+    WarehouseError,
 )
 from investigator.analytics.registry import (
     LOCATION,
@@ -83,13 +84,30 @@ class BigQueryWarehouse:
         budget.reserve_job()
         parameters = query_parameters(query)
         estimate = self._dry_run(query, parameters, budget)
-        if estimate > self._max_bytes:
-            raise QueryBudgetError(
-                f"{query.template_version} would scan {estimate} bytes, "
-                f"above the {self._max_bytes}-byte cap"
+        try:
+            if estimate > self._max_bytes:
+                raise QueryBudgetError(
+                    f"{query.template_version} would scan {estimate} bytes, "
+                    f"above the {self._max_bytes}-byte cap"
+                )
+            budget.check_estimate(estimate)
+        except QueryBudgetError:
+            # The slot was reserved, but no execution job was submitted.
+            logger.warning(
+                "bigquery job refused before submission",
+                extra={"template_version": query.template_version, "estimated_bytes": estimate},
             )
+            raise
         job = self._submit(query, parameters, budget)
-        rows = self._collect(job, budget)
+        try:
+            rows = self._collect(job, budget)
+        except WarehouseError:
+            # The job was submitted, so it may have cost bytes nobody saw: name it for follow-up.
+            logger.warning(
+                "bigquery job did not complete; final cost unknown",
+                extra={"template_version": query.template_version, "job_id": job.job_id},
+            )
+            raise
         budget.processed_bytes += job.total_bytes_processed or 0
         logger.info(
             "bigquery job finished",

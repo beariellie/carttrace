@@ -74,7 +74,9 @@ class ScriptedWarehouse(FixtureWarehouse):
         extra_jobs: int = 0,
         clock: FakeClock | None = None,
         processed_bytes: int = 0,
+        funnel_error: Exception | None = None,
     ) -> None:
+        self.funnel_error = funnel_error
         self.overview = overview or SYNTHETIC_OVERVIEWS[HOLIDAY_DROP]
         self.funnel = funnel or SYNTHETIC_FUNNELS[HOLIDAY_DROP]
         self.failures = failures or {}
@@ -101,6 +103,8 @@ class ScriptedWarehouse(FixtureWarehouse):
 
     def get_funnel(self, windows: ComparisonWindows, budget: QueryBudget) -> FunnelResult:
         self._spend("funnel", budget)
+        if self.funnel_error is not None:
+            raise self.funnel_error
         return self.funnel
 
     def _spend(self, call: str, budget: QueryBudget) -> None:
@@ -246,7 +250,11 @@ def test_loop_stops_at_the_deadline() -> None:
     warehouse = ScriptedWarehouse(clock=clock)  # the overview takes 60 s
     response = run(investigator(warehouse, clock=clock), request())
     assert warehouse.calls == ["overview"]
-    assert ("decide", "stopped: deadline reached") in stage_trace(response)
+    assert ("decide", "deadline reached") in stage_trace(response)
+    # The analyst asked what drove the change; the clock ended that search, so it is not
+    # a complete answer and the response says why.
+    assert response.status is Status.PARTIAL
+    assert WarningCode.DEADLINE_REACHED in warning_codes(response)
 
 
 def test_decision_calls_never_exceed_two() -> None:
@@ -296,7 +304,9 @@ def test_missing_amounts_make_revenue_partial_and_breakdowns_use_events() -> Non
     warehouse = ScriptedWarehouse(overview=replace(base, focus=focus))
     response = run(investigator(warehouse, mode=Mode.LIVE), request(breakdown="device"))
     assert response.status is Status.PARTIAL
-    assert "recorded amounts only" in response.claims[0].text
+    assert response.claims[0].text.startswith(
+        "Recorded purchase revenue (leaving out 12 focus and 0 baseline purchases with no amount)"
+    )
     assert WarningCode.PARTIAL_REVENUE_COVERAGE in warning_codes(response)
     assert WarningCode.SYNTHETIC_FIXTURE not in warning_codes(response)
 
@@ -373,6 +383,30 @@ def test_low_volume_funnel_names_no_largest_decline() -> None:
     response = run(investigator(ScriptedWarehouse(funnel=small)), request("Show the funnel"))
     assert WarningCode.LOW_VOLUME_FUNNEL in warning_codes(response)
     assert response.claims[-1].text.startswith("No step rate declined")
+
+
+@pytest.mark.parametrize(
+    "error", [QueryTimeoutError("slow"), QueryBudgetError("estimate 9 GiB above cap")]
+)
+def test_failed_funnel_keeps_the_verified_overview(error: Exception) -> None:
+    warehouse = ScriptedWarehouse(funnel_error=error)
+    response = run(investigator(warehouse), request("Show the funnel"))
+    assert response.status is Status.PARTIAL and response.intent is Intent.FUNNEL
+    assert [item.kind for item in response.evidence] == ["overview"]
+    cited = {ref.source_id for claim in response.claims for ref in claim.refs if ref.row_key}
+    assert cited == {"E1"}
+    assert WarningCode.FUNNEL_UNAVAILABLE in warning_codes(response)
+    assert WarningCode.FUNNEL_RULES not in warning_codes(response)  # no stage claims
+    assert "GiB" not in warning_text(response, WarningCode.FUNNEL_UNAVAILABLE)
+
+
+def test_funnel_that_does_not_start_from_the_overview_sessions_is_dropped() -> None:
+    base = SYNTHETIC_OVERVIEWS[HOLIDAY_DROP]
+    overview = replace(base, focus=replace(base.focus, sessions=base.focus.sessions + 1))
+    response = run(investigator(ScriptedWarehouse(overview=overview)), request("Show the funnel"))
+    assert response.status is Status.PARTIAL
+    assert [item.kind for item in response.evidence] == ["overview"]
+    assert "did not reconcile" in warning_text(response, WarningCode.FUNNEL_UNAVAILABLE)
 
 
 def test_funnel_without_started_sessions_is_insufficient_data() -> None:
@@ -522,3 +556,28 @@ def test_duplicate_transaction_rows_raise_a_warning_but_keep_event_grain() -> No
     response = run(investigator(), request())
     assert WarningCode.DUPLICATE_TRANSACTION_ROWS in warning_codes(response)
     assert response.evidence[0].rows[1].focus == 260  # type: ignore[union-attr]
+
+
+def test_failed_funnel_is_a_partial_answer_over_http() -> None:
+    from fastapi.testclient import TestClient
+
+    from investigator.api import create_app
+
+    app = create_app(investigator(ScriptedWarehouse(funnel_error=QueryTimeoutError("slow"))))
+    body = {"question": "Show the funnel", "focus": HOLIDAY.model_dump(mode="json")}
+    reply = TestClient(app).post("/v1/investigations", json=body)
+    assert reply.status_code == 200
+    assert reply.json()["status"] == "partial"
+    assert [item["kind"] for item in reply.json()["evidence"]] == ["overview"]
+
+
+def test_the_reusable_scope_keeps_only_what_the_analyst_named() -> None:
+    named = run(investigator(), request("How did revenue change by device?"))
+    assert named.scope == Scope(focus=HOLIDAY, breakdown=Breakdown.DEVICE)
+    # The drill-down loop chose these dimensions itself, so a follow-up does not inherit them.
+    automatic = run(investigator(), request())
+    assert automatic.scope == Scope(focus=HOLIDAY, breakdown=None)
+    funnel = run(investigator(), request("Show the funnel"))
+    assert funnel.scope == Scope(focus=HOLIDAY, breakdown=None)
+    definition = run(investigator(), request("What counts as a session?", focus=None))
+    assert definition.scope is None

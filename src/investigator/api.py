@@ -33,6 +33,7 @@ from investigator.contracts import (
 )
 from investigator.graph import Investigator
 from investigator.planner import PlannerUnavailableError
+from investigator.request_context import configure_logging
 
 MAX_BODY_BYTES = 8 * 1024
 # Spec §8: per-process admission limits for the single-worker local app.
@@ -169,6 +170,7 @@ async def _unexpected_error(request: Request, exc: Exception) -> JSONResponse:
 def create_app(
     investigator: Investigator | None = None, gate: RequestGate | None = None
 ) -> FastAPI:
+    configure_logging()
     investigator = investigator or build_investigator(Settings.from_env())
     gate = gate or RequestGate()
     app = FastAPI(title="carttrace", version=__version__)
@@ -186,8 +188,12 @@ def create_app(
 
     @app.get("/readyz")
     def readyz() -> dict[str, str]:
-        """The configured mode is initialised. Never starts a query job or a model call."""
-        return {"status": "ready", "mode": investigator.mode.value}
+        """The configured mode and which backend serves planning and retrieval.
+
+        Says what is configured, so an operator knows what will serve the first answer. It
+        never starts a query job, a model call or a database connection.
+        """
+        return {"status": "ready", "mode": investigator.mode.value, **investigator.backends}
 
     @app.get("/v1/catalog")
     def catalog() -> Catalog:

@@ -10,6 +10,7 @@ from typing import Protocol
 
 import httpx
 
+from investigator.request_context import OVERVIEW_RESERVE_S, cap
 from investigator.retrieval import RetrievalError
 
 EMBEDDING_DIMENSIONS = 768
@@ -58,6 +59,7 @@ class OllamaEmbedder:
 
     def __init__(self, base_url: str, model: str, timeout_s: float) -> None:
         self.model = model
+        self._timeout_s = timeout_s
         self._client = httpx.Client(base_url=base_url, timeout=timeout_s)
         nomic = model.split(":")[0] == "nomic-embed-text"
         self._document_prefix, self._query_prefix = NOMIC_PREFIXES if nomic else ("", "")
@@ -66,16 +68,27 @@ class OllamaEmbedder:
         return self._embed([self._document_prefix + text for text in texts])
 
     def embed_query(self, text: str) -> list[float]:
-        return self._embed([self._query_prefix + text])[0]
+        timeout_s = cap(self._timeout_s, OVERVIEW_RESERVE_S)
+        if timeout_s <= 0:
+            raise RetrievalError("no request time left for the embedding call")
+        return self._embed([self._query_prefix + text], timeout_s)[0]
 
-    def _embed(self, texts: list[str]) -> list[list[float]]:
+    def _embed(self, texts: list[str], timeout_s: float | None = None) -> list[list[float]]:
+        if not texts:
+            return []  # an unchanged corpus re-seed has nothing to embed: no network call
         try:
-            response = self._client.post("/api/embed", json={"model": self.model, "input": texts})
+            response = self._client.post(
+                "/api/embed",
+                json={"model": self.model, "input": texts},
+                timeout=timeout_s or self._timeout_s,
+            )
             response.raise_for_status()
             vectors = response.json()["embeddings"]
-        except (httpx.HTTPError, KeyError, ValueError) as error:
+            if not isinstance(vectors, list) or len(vectors) != len(texts):
+                raise ValueError(f"expected {len(texts)} embeddings")
+            return [check_vector(vector) for vector in vectors]
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
             raise RetrievalError("the embedding model is unavailable") from error
-        return [check_vector(vector) for vector in vectors]
 
 
 def check_vector(vector: list[float]) -> list[float]:

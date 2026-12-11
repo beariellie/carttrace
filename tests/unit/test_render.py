@@ -4,7 +4,8 @@ from dataclasses import replace
 from decimal import Decimal
 
 from investigator.analytics.contracts import BucketTotals
-from investigator.domain import Breakdown
+from investigator.contracts import RowField
+from investigator.domain import Breakdown, MetricId
 from investigator.evidence import breakdown_evidence, overview_evidence
 from investigator.fixture import HOLIDAY_DROP, SYNTHETIC_BREAKDOWNS, SYNTHETIC_OVERVIEWS
 from investigator.render import breakdown_claims
@@ -72,3 +73,41 @@ def test_no_overall_change_highlights_no_bucket() -> None:
     steady = replace(OVERVIEW, focus=OVERVIEW.baseline)
     draft = claim_for(DEVICE.baseline, DEVICE.baseline, overview=steady)
     assert draft.text.startswith("Purchase revenue did not change overall")
+
+
+# The revenue leader (desktop) and the purchase-count leader (mobile) differ here.
+SPLIT_FOCUS = buckets(("desktop", 300, "10000.00", 0), ("mobile", 100, "5380.50", 0))
+SPLIT_BASELINE = buckets(("desktop", 400, "40000.00", 0), ("mobile", 300, "8120.00", 0))
+
+
+def split_claims(**asked):
+    result = replace(DEVICE, focus=SPLIT_FOCUS, baseline=SPLIT_BASELINE)
+    return breakdown_claims(
+        breakdown_evidence(result, "E2"), overview_evidence(OVERVIEW, "E1"), **asked
+    )
+
+
+def test_a_purchase_question_ranks_buckets_by_purchase_events() -> None:
+    [claim] = split_claims(asked_metric=MetricId.PURCHASE_EVENTS)
+    assert claim.text.startswith("By device category, mobile moved the most: purchase events fell")
+    assert "by 200 (66.7%)" in claim.text
+    assert claim.refs[0].row_key == "mobile"
+    assert claim.refs[0].field is RowField.PURCHASE_EVENTS_DELTA
+
+
+def test_a_revenue_question_still_ranks_by_revenue() -> None:
+    [claim] = split_claims(asked_metric=MetricId.PURCHASE_REVENUE_USD)
+    assert "desktop moved the most: purchase revenue fell by $30,000.00" in claim.text
+    assert claim.refs[0].field is RowField.REVENUE_USD_DELTA
+
+
+def test_a_named_bucket_is_reported_even_when_another_moved_more() -> None:
+    named, mover = split_claims(asked_bucket="mobile")
+    assert named.text.startswith("By device category, mobile: purchase revenue fell by $2,739.50")
+    assert named.refs[0].row_key == "mobile"
+    assert "desktop moved the most" in mover.text
+
+
+def test_a_named_bucket_that_also_moved_most_is_reported_once() -> None:
+    [claim] = split_claims(asked_bucket="desktop")
+    assert claim.text.startswith("By device category, desktop: purchase revenue fell")
